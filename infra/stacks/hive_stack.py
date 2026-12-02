@@ -317,6 +317,16 @@ class HiveStack(cdk.Stack):
             abort_incomplete_multipart_upload_after=cdk.Duration.days(1),
             enabled=True,
         )
+        # Direct uploads (blob_upload_url, #718) land under ``pending/``
+        # and are moved to ``{owner}/{memory_id}`` by blob_commit. Anything
+        # still pending after a day was never committed — expire it. The
+        # prefix is new, so this rule cannot touch any existing object.
+        blobs_bucket.add_lifecycle_rule(
+            id="ExpirePendingUploads",
+            prefix="pending/",
+            expiration=cdk.Duration.days(1),
+            enabled=True,
+        )
 
         app_version = os.environ.get("APP_VERSION", "dev")
         common_env = {

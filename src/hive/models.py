@@ -85,6 +85,10 @@ class Memory(BaseModel):
     s3_uri: str | None = None
     content_type: str | None = None
     size_bytes: int | None = None
+    # Hex SHA-256 of a binary memory's bytes (#718/#719). Set on every
+    # binary write since v0.29; None for blobs stored before that, in
+    # which case blob_download_url computes it on demand.
+    sha256: str | None = None
 
     # ------------------------------------------------------------------
     # DynamoDB serialisation
@@ -133,6 +137,8 @@ class Memory(BaseModel):
             item["content_type"] = self.content_type
         if self.size_bytes is not None:
             item["size_bytes"] = self.size_bytes
+        if self.sha256 is not None:
+            item["sha256"] = self.sha256
         return item
 
     def to_dynamo_tag_items(self) -> list[dict[str, Any]]:
@@ -213,6 +219,7 @@ class Memory(BaseModel):
             s3_uri=item.get("s3_uri"),
             content_type=item.get("content_type"),
             size_bytes=int(item["size_bytes"]) if item.get("size_bytes") is not None else None,
+            sha256=item.get("sha256"),
         )
 
     @property
@@ -233,6 +240,91 @@ class Memory(BaseModel):
         detect concurrent-write conflicts.
         """
         return self.updated_at.isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Blob upload reservation (#718)
+# ---------------------------------------------------------------------------
+
+
+class BlobUpload(BaseModel):
+    """A reserved direct upload, waiting for ``blob_commit``.
+
+    Stored at ``PK=BLOBUPLOAD#{key}``, ``SK=META`` with a DynamoDB TTL a
+    day after the upload window closes. ``scope`` is the reserver's
+    workspace (or user / client for unbound legacy callers) — another
+    scope cannot take over or commit a live reservation.
+    """
+
+    key: str
+    upload_id: str = Field(default_factory=_new_id)
+    scope: str
+    owner_client_id: str
+    owner_user_id: str | None = None
+    workspace_id: str | None = None
+    content_type: str
+    size_bytes: int
+    sha256: str
+    tags: list[str] = Field(default_factory=list)
+    memory_expires_at: datetime | None = None
+    object_key: str
+    created_at: datetime = Field(default_factory=_now_utc)
+    upload_expires_at: datetime
+    commit_deadline: datetime
+
+    def to_dynamo(self) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "PK": f"BLOBUPLOAD#{self.key}",
+            "SK": "META",
+            "key": self.key,
+            "upload_id": self.upload_id,
+            "scope": self.scope,
+            "owner_client_id": self.owner_client_id,
+            "content_type": self.content_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "tags": self.tags,
+            "object_key": self.object_key,
+            "created_at": self.created_at.isoformat(),
+            "upload_expires_at": self.upload_expires_at.isoformat(),
+            "commit_deadline": self.commit_deadline.isoformat(),
+            # Numeric copy for the takeover condition, plus TTL cleanup.
+            "commit_deadline_epoch": int(self.commit_deadline.timestamp()),
+            "ttl": int(self.commit_deadline.timestamp()) + 24 * 3600,
+        }
+        if self.owner_user_id is not None:
+            item["owner_user_id"] = self.owner_user_id
+        if self.workspace_id is not None:
+            item["workspace_id"] = self.workspace_id
+        if self.memory_expires_at is not None:
+            item["memory_expires_at"] = self.memory_expires_at.isoformat()
+        return item
+
+    @classmethod
+    def from_dynamo(cls, item: dict[str, Any]) -> BlobUpload:
+        mea = item.get("memory_expires_at")
+        return cls(
+            key=item["key"],
+            upload_id=item["upload_id"],
+            scope=item["scope"],
+            owner_client_id=item["owner_client_id"],
+            owner_user_id=item.get("owner_user_id"),
+            workspace_id=item.get("workspace_id"),
+            content_type=item["content_type"],
+            size_bytes=int(item["size_bytes"]),
+            sha256=item["sha256"],
+            tags=item.get("tags", []),
+            memory_expires_at=datetime.fromisoformat(mea) if mea else None,
+            object_key=item["object_key"],
+            created_at=datetime.fromisoformat(item["created_at"]),
+            upload_expires_at=datetime.fromisoformat(item["upload_expires_at"]),
+            commit_deadline=datetime.fromisoformat(item["commit_deadline"]),
+        )
+
+    @property
+    def is_expired(self) -> bool:
+        """Past the commit deadline — the reservation is dead."""
+        return _now_utc() >= self.commit_deadline
 
 
 # ---------------------------------------------------------------------------

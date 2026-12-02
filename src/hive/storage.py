@@ -30,6 +30,7 @@ from hive.models import (
     ActivityEvent,
     ApiKey,
     AuthorizationCode,
+    BlobUpload,
     Invite,
     Memory,
     MemoryVersion,
@@ -517,6 +518,55 @@ class HiveStorage:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return  # no claim, or the claim belongs to another memory
             logger.warning("Failed to release key claim for %r (non-fatal)", key, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Blob upload reservations (#718)
+    # ------------------------------------------------------------------
+
+    def put_blob_upload(self, upload: BlobUpload) -> bool:
+        """Write ``upload`` unless another scope holds a live reservation.
+
+        Succeeds when no reservation exists for the key, the existing one
+        is past its commit deadline, or it belongs to the same scope (a
+        re-request replaces it). Returns ``False`` when a different scope's
+        live reservation blocks the write.
+        """
+        try:
+            self.table.put_item(
+                Item=upload.to_dynamo(),
+                ConditionExpression=(
+                    Attr("PK").not_exists()
+                    | Attr("commit_deadline_epoch").lt(int(_now().timestamp()))
+                    | Attr("scope").eq(upload.scope)
+                ),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def get_blob_upload(self, key: str) -> BlobUpload | None:
+        """The live reservation for ``key``, or ``None`` (missing or expired)."""
+        resp = self.table.get_item(Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"})
+        item = resp.get("Item")
+        if item is None:
+            return None
+        upload = BlobUpload.from_dynamo(item)  # type: ignore[arg-type]
+        if upload.is_expired:
+            return None
+        return upload
+
+    def delete_blob_upload(self, key: str, upload_id: str) -> None:
+        """Remove the reservation, only if it is still ``upload_id``'s."""
+        try:
+            self.table.delete_item(
+                Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"},
+                ConditionExpression=Attr("upload_id").eq(upload_id),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
 
     def get_memory_by_id(self, memory_id: str) -> Memory | None:
         item = self._get_memory_meta(memory_id)
