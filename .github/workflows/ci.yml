@@ -637,7 +637,8 @@ jobs:
     name: E2E Tests (dev)
     needs: deploy-dev
     if: github.event_name == 'push' && github.ref == 'refs/heads/development'
-    runs-on: ubuntu-latest
+    # Playwright 1.58 doesn't support ubuntu-latest (26.04) — pin until upgraded.
+    runs-on: ubuntu-24.04
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
     steps:
@@ -888,7 +889,8 @@ jobs:
     name: E2E Tests (prod)
     needs: deploy-prod
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # Playwright 1.58 doesn't support ubuntu-latest (26.04) — pin until upgraded.
+    runs-on: ubuntu-24.04
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
     steps:
