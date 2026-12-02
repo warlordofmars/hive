@@ -28,6 +28,9 @@ hive/
 │       ├── logging_config.py  # Structured JSON logging setup
 │       ├── metrics.py         # CloudWatch EMF metrics helpers
 │       ├── vector_store.py    # S3 Vectors integration for semantic search
+│       ├── blob_store.py      # S3 blob storage + presigned PUT/GET URLs
+│       ├── blob_transfer.py   # Direct-transfer checks (type sniff, sha256, TTL)
+│       ├── file_fetch.py      # SSRF-hardened file fetch for share_file
 │       ├── auth/
 │       │   ├── oauth.py       # OAuth 2.1 authorization server
 │       │   ├── dcr.py         # Dynamic Client Registration (RFC 7591)
@@ -119,6 +122,15 @@ hive/
 - `list_memories(tag)` — list memories by tag
 - `search_memories(query)` — semantic search across memories via S3 Vectors
 - `summarize_context(topic)` — synthesize memories into a summary
+- `blob_upload_url(key, content_type, size, sha256, tags[], ttl_seconds, pin)`
+  — presigned S3 PUT for a direct image upload (bytes never pass through
+  the model)
+- `blob_commit(key)` — re-check size, sha256 and magic bytes of an upload,
+  then store it as a memory
+- `blob_download_url(key, expires_in)` — presigned S3 GET link for a file
+  memory
+- `share_file(key, file, tags[], ttl_seconds, pin)` — ChatGPT file input
+  (`openai/fileParams`); Hive fetches the file server-side
 
 ## Auth
 
@@ -158,6 +170,9 @@ hive/
 - Key-claim items: `PK=KEYCLAIM#{key}`, `SK=META`
   (uniqueness anchor for `remember_if_absent` conditional writes;
   released on memory delete, stale claims reclaimed at conflict time)
+- Blob upload reservations: `PK=BLOBUPLOAD#{key}`, `SK=META`
+  (TTL enabled; one live reservation per key, held by the reserving
+  workspace scope; consumed by `blob_commit`)
 - GSIs:
   - `TagIndex` — `GSI2PK=TAG#{tag}`, `GSI2SK=memory_id` (for list_memories)
   - `ClientIdIndex` — `GSI3PK=CLIENT#{client_id}` (for client lookups)

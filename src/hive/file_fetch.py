@@ -178,5 +178,7 @@ async def fetch_file(url: str, *, max_bytes: int) -> FetchedFile:
         raise
     except (TimeoutError, httpx.TimeoutException) as exc:
         raise FetchError("timed out downloading the file.") from exc
-    except httpx.HTTPError as exc:
+    # httpx.InvalidURL is not an HTTPError: a control character urlsplit
+    # lets through (in the URL or a redirect Location) surfaces here.
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise FetchError(f"could not download the file ({type(exc).__name__}).") from exc

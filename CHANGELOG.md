@@ -8,6 +8,47 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 _Changes accumulated on `development` since v0.28.2. Will be rolled into the next release._
 
+### Added
+
+#### MCP
+
+- **Direct image upload with `blob_upload_url` + `blob_commit`.** Agents with
+  a shell can now move an image from disk into Hive without the model ever
+  carrying its bytes. `blob_upload_url` reserves the key and returns a
+  15-minute presigned S3 `PUT` with `Content-Type`, `Content-Length` and
+  `x-amz-checksum-sha256` signed in, so S3 rejects a body of the wrong size,
+  type or hash; `blob_commit` then re-checks size, SHA-256 and the real type
+  from the file's magic bytes before the memory becomes visible, and discards
+  the upload if anything fails. Uploads must be committed within 75 minutes,
+  and uncommitted ones are removed by an S3 lifecycle rule on `pending/`.
+  Images only (PNG, JPEG, GIF, WebP, SVG), up to 10 MB, with no MCP
+  request-size ceiling in the way. (#718)
+- **Download links with `blob_download_url`.** Returns a presigned `GET` link
+  (60–3600 s, default 5 minutes) for any image or blob memory, on the single
+  stable host `{bucket}.s3.us-east-1.amazonaws.com`: plain `GET`, no headers,
+  no redirects, served as `Content-Disposition: attachment`, so sandboxed
+  clients only need to allow-list one host. The result carries `size` and
+  `sha256` for verifying the download; the link itself is never stored, and
+  the request is logged as a recall. (#719)
+- **`share_file` for ChatGPT.** Declares `openai/fileParams`, so ChatGPT
+  passes a generated or uploaded image as a file object and Hive fetches it
+  server-side. The fetch is SSRF-hardened: https only, a host allow-list
+  (`HIVE_SHARE_FILE_ALLOWED_HOSTS`, default `*.oaiusercontent.com`), every
+  DNS answer must be public and the connection is pinned to it, redirects are
+  re-validated (at most 3), with bounded timeouts and a streamed 10 MB cap.
+  The stored type always comes from the file's magic bytes. (#720)
+
+### Changed
+
+#### MCP
+
+- **Transferred files expire after 30 days by default.** Files saved through
+  `blob_commit` or `share_file` expire after 30 days
+  (`HIVE_BLOB_DEFAULT_TTL_SECONDS`) unless the call passes `ttl_seconds` or
+  `pin=true`. `remember_blob` still sets no expiry, but every binary write now
+  records the file's SHA-256 so download links can be verified. (#718, #719,
+  #720)
+
 ## v0.28.2 — 2026-06-15
 
 A patch release that stops the Hive MCP server from forcing frequent full

@@ -8,9 +8,12 @@ Requires environment variables:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import uuid
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -63,6 +66,13 @@ def _is_error(result: dict) -> bool:
 def _run_id() -> str:
     """Short unique prefix for keys/tags created in a test run."""
     return uuid.uuid4().hex[:8]
+
+
+def _structured(result: dict) -> dict:
+    """Extract ``structuredContent`` from a tools/call JSON-RPC response."""
+    structured = result.get("result", {}).get("structuredContent")
+    assert isinstance(structured, dict), f"no structuredContent in {result!r}"
+    return structured
 
 
 # ---------------------------------------------------------------------------
@@ -412,4 +422,142 @@ class TestMCPIsolationE2E:
                     f"Client B should see 0 memories for client A's tag, got {data['count']}"
                 )
             finally:
+                await _call(http, live_token, "forget", {"key": key})
+
+
+# ---------------------------------------------------------------------------
+# Direct blob transfer (#718 / #719) — bytes go straight to/from S3
+# ---------------------------------------------------------------------------
+
+# A valid 32×32 RGBA PNG. 32×32 is the smallest size consuming clients render
+# (#649), so the fixture stays a realistic image rather than a 1×1 stub.
+_PNG_32 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAALUlEQVR42u3OIQEAAAgDsOck"
+    "Ma0gxs3E/JLZqxIQEBAQEBAQEBAQEBAQEGgHHn/LhHlnLcV4AAAAAElFTkSuQmCC"
+)
+
+
+@pytest.mark.asyncio
+class TestMCPBlobTransferE2E:
+    async def test_upload_commit_download_round_trip(self, live_token):
+        """blob_upload_url → PUT to S3 → blob_commit → blob_download_url → GET."""
+        import httpx
+
+        rid = _run_id()
+        key = f"e2e-{rid}-blob-upload"
+        tag = f"e2e-blob-{rid}"
+        data = _PNG_32
+        digest = hashlib.sha256(data).hexdigest()
+
+        async with (
+            httpx.AsyncClient(base_url=MCP_URL, timeout=60.0) as http,
+            httpx.AsyncClient(timeout=60.0, follow_redirects=False) as s3,
+        ):
+            try:
+                r = await _call(
+                    http,
+                    live_token,
+                    "blob_upload_url",
+                    {
+                        "key": key,
+                        "content_type": "image/png",
+                        "size": len(data),
+                        "sha256": digest,
+                        "tags": [tag],
+                    },
+                )
+                assert not _is_error(r), f"blob_upload_url failed: {_text(r)}"
+                upload = _structured(r)
+                assert upload["key"] == key
+                assert upload["method"] == "PUT"
+                assert upload["content_type"] == "image/png"
+                assert upload["size"] == len(data)
+                assert upload["sha256"] == digest
+                assert upload["memory_expires_at"] is not None  # default 30-day TTL
+                assert urlsplit(upload["url"]).scheme == "https"
+                assert urlsplit(upload["url"]).hostname == upload["host"]
+                assert set(upload["headers"]) == {"Content-Type", "x-amz-checksum-sha256"}
+
+                put = await s3.put(upload["url"], content=data, headers=upload["headers"])
+                assert put.status_code == 200, f"S3 PUT failed: {put.status_code} {put.text}"
+
+                r2 = await _call(http, live_token, "blob_commit", {"key": key})
+                assert not _is_error(r2), f"blob_commit failed: {_text(r2)}"
+                committed = _structured(r2)
+                assert committed["key"] == key
+                assert committed["status"] == "stored"
+                assert committed["content_type"] == "image/png"
+                assert committed["size"] == len(data)
+                assert committed["sha256"] == digest
+                assert committed["tags"] == [tag]
+                assert committed["expires_at"] is not None
+                assert committed["version"]
+
+                r3 = await _call(http, live_token, "blob_download_url", {"key": key})
+                assert not _is_error(r3), f"blob_download_url failed: {_text(r3)}"
+                download = _structured(r3)
+                assert download["key"] == key
+                assert download["method"] == "GET"
+                assert download["expires_in"] == 300
+                assert download["content_type"] == "image/png"
+                assert download["size"] == len(data)
+                assert download["sha256"] == digest
+                assert download["filename"].endswith(".png")
+                assert download["host"] == upload["host"]
+                assert urlsplit(download["url"]).scheme == "https"
+                assert urlsplit(download["url"]).hostname == download["host"]
+
+                got = await s3.get(download["url"])
+                assert not got.is_redirect, f"download redirected to {got.headers.get('location')}"
+                assert got.status_code == 200, f"S3 GET failed: {got.status_code} {got.text}"
+                assert got.url.host == download["host"]
+                assert got.content == data
+                assert hashlib.sha256(got.content).hexdigest() == digest
+                assert got.headers.get("content-disposition", "").startswith("attachment")
+            finally:
+                await _call(http, live_token, "forget", {"key": key})
+
+    async def test_upload_with_mismatched_sha256_is_rejected(self, live_token):
+        """S3 refuses a body whose SHA-256 differs from the declared one, and
+        blob_commit then reports that nothing was uploaded."""
+        import httpx
+
+        rid = _run_id()
+        key = f"e2e-{rid}-blob-upload-badsha"
+        declared = _PNG_32
+        # Same length (so Content-Length still matches) but different bytes.
+        tampered = declared[:-1] + bytes([declared[-1] ^ 0xFF])
+        assert len(tampered) == len(declared)
+
+        async with (
+            httpx.AsyncClient(base_url=MCP_URL, timeout=60.0) as http,
+            httpx.AsyncClient(timeout=60.0, follow_redirects=False) as s3,
+        ):
+            try:
+                r = await _call(
+                    http,
+                    live_token,
+                    "blob_upload_url",
+                    {
+                        "key": key,
+                        "content_type": "image/png",
+                        "size": len(declared),
+                        "sha256": hashlib.sha256(declared).hexdigest(),
+                    },
+                )
+                assert not _is_error(r), f"blob_upload_url failed: {_text(r)}"
+                upload = _structured(r)
+
+                put = await s3.put(upload["url"], content=tampered, headers=upload["headers"])
+                assert put.status_code != 200, "S3 accepted a body with the wrong SHA-256"
+                assert put.status_code >= 400, f"unexpected S3 status {put.status_code}"
+
+                r2 = await _call(http, live_token, "blob_commit", {"key": key})
+                assert _is_error(r2), "blob_commit succeeded although S3 rejected the upload"
+                assert "Nothing has been uploaded" in _text(r2)
+
+                r3 = await _call(http, live_token, "recall", {"key": key})
+                assert _is_error(r3), "a rejected upload must not become a memory"
+            finally:
+                # Nothing should have been stored; forget is a no-op safety net.
                 await _call(http, live_token, "forget", {"key": key})
