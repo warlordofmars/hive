@@ -14,6 +14,9 @@ DynamoDB single-table design:
   Invite items:     PK=INVITE#{invite_id}   SK=META          (TTL enabled)
   Mgmt state:       PK=MGMT_STATE#{state}   SK=META          (TTL enabled)
   API key items:    PK=APIKEY#{key_id}      SK=META
+  Key-claim items:  PK=KEYCLAIM#{key}       SK=META          (uniqueness anchor
+                    for remember_if_absent conditional writes; released on
+                    memory delete, reclaimed at conflict time when stale)
 
 GSIs:
   TagIndex:              PK=TAG#{tag}, SK=memory_id   — list_memories(tag)
@@ -82,6 +85,10 @@ class Memory(BaseModel):
     s3_uri: str | None = None
     content_type: str | None = None
     size_bytes: int | None = None
+    # Hex SHA-256 of a binary memory's bytes (#718/#719). Set on every
+    # binary write since v0.29; None for blobs stored before that, in
+    # which case blob_download_url computes it on demand.
+    sha256: str | None = None
 
     # ------------------------------------------------------------------
     # DynamoDB serialisation
@@ -130,6 +137,8 @@ class Memory(BaseModel):
             item["content_type"] = self.content_type
         if self.size_bytes is not None:
             item["size_bytes"] = self.size_bytes
+        if self.sha256 is not None:
+            item["sha256"] = self.sha256
         return item
 
     def to_dynamo_tag_items(self) -> list[dict[str, Any]]:
@@ -162,16 +171,21 @@ class Memory(BaseModel):
             raise ValueError("owner_user_id required to build USERTAG items")
         items = []
         for tag in self.tags:
-            items.append(
-                {
-                    "PK": f"USERTAG#{self.owner_user_id}",
-                    "SK": f"TAG#{tag}#MEMORY#{self.memory_id}",
-                    "memory_id": self.memory_id,
-                    "key": self.key,
-                    "owner_client_id": self.owner_client_id,
-                    "owner_user_id": self.owner_user_id,
-                }
-            )
+            item = {
+                "PK": f"USERTAG#{self.owner_user_id}",
+                "SK": f"TAG#{tag}#MEMORY#{self.memory_id}",
+                "memory_id": self.memory_id,
+                "key": self.key,
+                "owner_client_id": self.owner_client_id,
+                "owner_user_id": self.owner_user_id,
+            }
+            # Workspace scoping (#493): stamp tag entries so list_distinct_tags
+            # can filter by workspace without hydrating each memory. Unstamped
+            # entries (pre-migration) stay visible in every workspace of the
+            # owner, matching the memory-level compat rules.
+            if self.workspace_id is not None:
+                item["workspace_id"] = self.workspace_id
+            items.append(item)
         return items
 
     @classmethod
@@ -205,6 +219,7 @@ class Memory(BaseModel):
             s3_uri=item.get("s3_uri"),
             content_type=item.get("content_type"),
             size_bytes=int(item["size_bytes"]) if item.get("size_bytes") is not None else None,
+            sha256=item.get("sha256"),
         )
 
     @property
@@ -225,6 +240,91 @@ class Memory(BaseModel):
         detect concurrent-write conflicts.
         """
         return self.updated_at.isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Blob upload reservation (#718)
+# ---------------------------------------------------------------------------
+
+
+class BlobUpload(BaseModel):
+    """A reserved direct upload, waiting for ``blob_commit``.
+
+    Stored at ``PK=BLOBUPLOAD#{key}``, ``SK=META`` with a DynamoDB TTL a
+    day after the upload window closes. ``scope`` is the reserver's
+    workspace (or user / client for unbound legacy callers) — another
+    scope cannot take over or commit a live reservation.
+    """
+
+    key: str
+    upload_id: str = Field(default_factory=_new_id)
+    scope: str
+    owner_client_id: str
+    owner_user_id: str | None = None
+    workspace_id: str | None = None
+    content_type: str
+    size_bytes: int
+    sha256: str
+    tags: list[str] = Field(default_factory=list)
+    memory_expires_at: datetime | None = None
+    object_key: str
+    created_at: datetime = Field(default_factory=_now_utc)
+    upload_expires_at: datetime
+    commit_deadline: datetime
+
+    def to_dynamo(self) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "PK": f"BLOBUPLOAD#{self.key}",
+            "SK": "META",
+            "key": self.key,
+            "upload_id": self.upload_id,
+            "scope": self.scope,
+            "owner_client_id": self.owner_client_id,
+            "content_type": self.content_type,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "tags": self.tags,
+            "object_key": self.object_key,
+            "created_at": self.created_at.isoformat(),
+            "upload_expires_at": self.upload_expires_at.isoformat(),
+            "commit_deadline": self.commit_deadline.isoformat(),
+            # Numeric copy for the takeover condition, plus TTL cleanup.
+            "commit_deadline_epoch": int(self.commit_deadline.timestamp()),
+            "ttl": int(self.commit_deadline.timestamp()) + 24 * 3600,
+        }
+        if self.owner_user_id is not None:
+            item["owner_user_id"] = self.owner_user_id
+        if self.workspace_id is not None:
+            item["workspace_id"] = self.workspace_id
+        if self.memory_expires_at is not None:
+            item["memory_expires_at"] = self.memory_expires_at.isoformat()
+        return item
+
+    @classmethod
+    def from_dynamo(cls, item: dict[str, Any]) -> BlobUpload:
+        mea = item.get("memory_expires_at")
+        return cls(
+            key=item["key"],
+            upload_id=item["upload_id"],
+            scope=item["scope"],
+            owner_client_id=item["owner_client_id"],
+            owner_user_id=item.get("owner_user_id"),
+            workspace_id=item.get("workspace_id"),
+            content_type=item["content_type"],
+            size_bytes=int(item["size_bytes"]),
+            sha256=item["sha256"],
+            tags=item.get("tags", []),
+            memory_expires_at=datetime.fromisoformat(mea) if mea else None,
+            object_key=item["object_key"],
+            created_at=datetime.fromisoformat(item["created_at"]),
+            upload_expires_at=datetime.fromisoformat(item["upload_expires_at"]),
+            commit_deadline=datetime.fromisoformat(item["commit_deadline"]),
+        )
+
+    @property
+    def is_expired(self) -> bool:
+        """Past the commit deadline — the reservation is dead."""
+        return _now_utc() >= self.commit_deadline
 
 
 # ---------------------------------------------------------------------------
@@ -636,9 +736,14 @@ class Token(BaseModel):
     issued_at: datetime = Field(default_factory=_now_utc)
     expires_at: datetime
     revoked: bool = False
+    # Workspaces (#491): the tenancy scope this token was issued for.
+    # None on legacy tokens minted before the workspace cutover — validation
+    # falls back to resolving the owner's Personal workspace in that case.
+    workspace_id: str | None = None
+    workspace_role: str | None = None
 
     def to_dynamo(self) -> dict[str, Any]:
-        return {
+        item: dict[str, Any] = {
             "PK": f"TOKEN#{self.jti}",
             "SK": "META",
             "jti": self.jti,
@@ -651,6 +756,11 @@ class Token(BaseModel):
             # DynamoDB TTL attribute
             "ttl": int(self.expires_at.timestamp()),
         }
+        if self.workspace_id is not None:
+            item["workspace_id"] = self.workspace_id
+        if self.workspace_role is not None:
+            item["workspace_role"] = self.workspace_role
+        return item
 
     @classmethod
     def from_dynamo(cls, item: dict[str, Any]) -> Token:
@@ -662,6 +772,8 @@ class Token(BaseModel):
             issued_at=datetime.fromisoformat(item["issued_at"]),
             expires_at=datetime.fromisoformat(item["expires_at"]),
             revoked=item.get("revoked", False),
+            workspace_id=item.get("workspace_id"),
+            workspace_role=item.get("workspace_role"),
         )
 
     @property
@@ -692,6 +804,13 @@ class EventType(str, Enum):
     client_registered = "client_registered"
     client_deleted = "client_deleted"
     account_deleted = "account_deleted"
+    # Workspace membership mutations (#495) — compliance audit trail
+    workspace_created = "workspace_created"
+    workspace_deleted = "workspace_deleted"
+    workspace_invite_sent = "workspace_invite_sent"
+    workspace_invite_accepted = "workspace_invite_accepted"
+    workspace_member_role_changed = "workspace_member_role_changed"
+    workspace_member_removed = "workspace_member_removed"
 
 
 class ActivityEvent(BaseModel):
@@ -864,6 +983,10 @@ class ClientRegistrationRequest(BaseModel):
     response_types: list[str] = Field(default_factory=lambda: ["code"])
     scope: str = _DEFAULT_SCOPE
     token_endpoint_auth_method: str = "none"
+    # Workspaces (#491): optional explicit workspace binding. When omitted the
+    # client is bound to the authenticating user's Personal workspace at the
+    # OAuth callback (backwards compatible with pre-workspace MCP clients).
+    workspace_id: str | None = None
 
 
 class ClientRegistrationResponse(BaseModel):
@@ -871,7 +994,8 @@ class ClientRegistrationResponse(BaseModel):
 
     ``client_secret`` is omitted entirely for public clients (RFC 7591 §3.2.1)
     rather than serialised as ``null``, which breaks strict Zod schemas in
-    clients such as mcp-remote.
+    clients such as mcp-remote.  ``workspace_id`` (a Hive extension, #491) is
+    likewise omitted when the client has no explicit workspace binding yet.
     """
 
     client_id: str
@@ -883,12 +1007,14 @@ class ClientRegistrationResponse(BaseModel):
     scope: str
     token_endpoint_auth_method: str
     client_id_issued_at: int  # Unix timestamp
+    workspace_id: str | None = None
 
     @model_serializer(mode="wrap")
-    def _drop_null_secret(self, handler: Any) -> dict:  # type: ignore[override]
+    def _drop_null_fields(self, handler: Any) -> dict:  # type: ignore[override]
         data = handler(self)
-        if data.get("client_secret") is None:
-            data.pop("client_secret", None)
+        for field in ("client_secret", "workspace_id"):
+            if data.get(field) is None:
+                data.pop(field, None)
         return data
 
     @classmethod
@@ -903,6 +1029,7 @@ class ClientRegistrationResponse(BaseModel):
             scope=c.scope,
             token_endpoint_auth_method=c.token_endpoint_auth_method,
             client_id_issued_at=int(c.created_at.timestamp()),
+            workspace_id=c.workspace_id,
         )
 
 
@@ -914,6 +1041,20 @@ class TokenResponse(BaseModel):
     expires_in: int
     refresh_token: str | None = None
     scope: str
+
+
+class WorkspaceTokenRequest(BaseModel):
+    """Request body for re-issuing a management JWT scoped to a workspace (#491)."""
+
+    workspace_id: str
+
+
+class WorkspaceTokenResponse(BaseModel):
+    """A freshly issued workspace-scoped management JWT (#491)."""
+
+    token: str
+    workspace_id: str
+    workspace_role: str
 
 
 class StatsResponse(BaseModel):

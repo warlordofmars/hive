@@ -6,7 +6,129 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 ## [Unreleased]
 
-_Changes accumulated on `development` since v0.28.2. Will be rolled into the next release._
+_Changes accumulated on `development` since v0.29.0. Will be rolled into the next release._
+
+## v0.29.0 — 2026-12-02
+
+A feature release that lets agents move image files through Hive without the
+bytes passing through the model, and ships the workspace-aware auth and
+query scoping work, token-revocation fixes and dependency security upgrades
+that accumulated on `development` since v0.28.2.
+
+### Added
+
+#### MCP
+
+- **Direct image upload with `blob_upload_url` + `blob_commit`.** Agents with
+  a shell can now move an image from disk into Hive without the model ever
+  carrying its bytes. `blob_upload_url` reserves the key and returns a
+  15-minute presigned S3 `PUT` with `Content-Type`, `Content-Length` and
+  `x-amz-checksum-sha256` signed in, so S3 rejects a body of the wrong size,
+  type or hash; `blob_commit` then re-checks size, SHA-256 and the real type
+  from the file's magic bytes before the memory becomes visible, and discards
+  the upload if anything fails. Uploads must be committed within 75 minutes,
+  and uncommitted ones are removed by an S3 lifecycle rule on `pending/`.
+  Images only (PNG, JPEG, GIF, WebP, SVG), up to 10 MB, with no MCP
+  request-size ceiling in the way. (#718, #722)
+- **Download links with `blob_download_url`.** Returns a presigned `GET` link
+  (60–3600 s, default 5 minutes) for any image or blob memory, on the single
+  stable host `hive-memory-blobs.s3.us-east-1.amazonaws.com`: plain `GET`, no
+  headers, no redirects, served as `Content-Disposition: attachment`, so
+  consumers only need to allow-list one host. The result carries `size` and
+  `sha256` for verifying the download; the link itself is never stored, and
+  the request is logged as a recall. (#719, #722)
+- **`share_file` for ChatGPT.** Declares `openai/fileParams`, so ChatGPT
+  passes a generated or uploaded image as a file object and Hive fetches it
+  server-side. The fetch is SSRF-hardened: https only, a host allow-list
+  (`HIVE_SHARE_FILE_ALLOWED_HOSTS`, default `*.oaiusercontent.com`), every
+  DNS answer must be public and the connection is pinned to it, redirects are
+  re-validated (at most 3), with bounded timeouts and a streamed 10 MB cap.
+  The stored type always comes from the file's magic bytes. Verified end to
+  end with a ChatGPT-generated image before release. (#720, #722)
+
+#### Workspaces
+
+- **Workspace-aware auth.** Every issued token (MCP access + refresh and the
+  management session) now carries `workspace_id` / `workspace_role` claims,
+  DCR registrations accept an optional `workspace_id` binding, and both login
+  flows auto-provision the user's Personal workspace. Legacy claim-free tokens
+  fall back to the owner's Personal workspace, so nothing existing breaks.
+  (#491, #705)
+- **Workspace compliance.** The GDPR export gains a `workspaces` section and
+  stamps `workspace_id` on every exported memory; workspace membership changes
+  write six new audit event types; and account deletion is refused (409) while
+  the user is the sole owner of a shared workspace. (#703)
+
+### Changed
+
+#### MCP
+
+- **Query tools are scoped to the caller's workspace.** `list_memories`,
+  `summarize_context`, `list_tags`, `search_memories`, `relate_memories`,
+  `pack_context` and `forget_all` now only see memories in the caller's
+  workspace (pre-migration rows stay visible until the post-deploy migration
+  stamps them), completing the per-key guard from #705. (#715)
+- **Transferred files expire after 30 days by default.** Files saved through
+  `blob_commit` or `share_file` expire after 30 days
+  (`HIVE_BLOB_DEFAULT_TTL_SECONDS`) unless the call passes `ttl_seconds` or
+  `pin=true`. `remember_blob` still sets no expiry, but every binary write now
+  records the file's SHA-256 so download links can be verified. (#722)
+
+#### Performance
+
+- **API-key auth uses an index instead of a table scan.** API-key lookups now
+  query the new sparse `ApiKeyHashIndex` GSI, falling back to the legacy scan
+  while the index backfills. (#589, #710)
+- **Cost Explorer responses are cached in DynamoDB.** The admin Dashboard no
+  longer triggers fresh Cost Explorer queries (≈ a third of the AWS bill) on
+  every load; responses are cached for 6 hours in the single table. (#702)
+
+### Fixed
+
+#### Security
+
+- **Deleting an account or an OAuth client now revokes its live tokens.**
+  Previously the deleted principal's access tokens (up to 1 h) and refresh
+  tokens (up to 30 days) kept working until they expired; both deletions now
+  sweep every outstanding token, with a second sweep closing the in-flight
+  mint race. (#708, #712)
+- **Vulnerable dependencies upgraded.** Clears the HIGH/CRITICAL Trivy findings
+  (including starlette and python-multipart) plus the pip-audit and npm audit
+  advisories published since June. (#700)
+- **Second dependency sweep for advisories published since July.** fastmcp
+  3.4.10 and mcp 1.30.0 (staying on their current major lines), 16 more
+  Python packages, the Python SDK's lockfile, and react-router-dom 7.18.7 for
+  open-redirect and ReDoS advisories in the UI. `requires-python` is now
+  `>=3.11`; dnspython's fix dropped 3.10, and Hive runs on 3.12. The
+  python-jose advisory PYSEC-2026-4298 has no fixed release; it is not
+  reachable in Hive (every `jwt.decode` pins its algorithm) and is ignored in
+  `pip-audit` until python-jose is replaced (#723). (#722)
+
+#### Auth
+
+- **Secret rotations apply without a Lambda restart.** JWT, origin-verify and
+  Google OAuth secrets are TTL-cached instead of cached for the container's
+  lifetime, so an SSM rotation takes effect on warm Lambdas. (#709)
+
+#### MCP
+
+- **`remember_if_absent` can no longer create duplicates under a race.** Two
+  concurrent callers could both see a key as absent; creation is now anchored
+  on a conditional key-claim write so exactly one wins. (#704)
+
+### Meta
+
+- **Weekly backup restore test fixed.** It had failed on every run because of
+  a non-existent AWS CLI flag; the prod PITR backups themselves were healthy
+  throughout. (#701)
+- **e2e: synthetic-traffic metrics assertion skipped while that schedule is
+  disabled.** (#707)
+- **SonarCloud steps are temporarily non-blocking.** The `SONAR_TOKEN`
+  secret is no longer accepted, so the SonarCloud scan no longer fails the
+  required Coverage Report job. Coverage reporting still gates. Restoring the
+  gate is tracked in #725. (#722)
+- **e2e jobs pinned to `ubuntu-24.04`.** GitHub's `ubuntu-latest` moved to
+  Ubuntu 26.04, which Playwright 1.58 can't install Chromium on. (#726, #727)
 
 ## v0.28.2 — 2026-06-15
 

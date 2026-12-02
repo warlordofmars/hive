@@ -19,6 +19,16 @@ Store a binary memory — an image, document, audio file, or any other non-text 
 - Calling `remember_blob` with the same key again **replaces** the existing binary content (upsert semantics, same `memory_id`).
 - The `data` payload (after Base64 decoding) must not exceed **10 MB**. In practice the deployed request path (CloudFront → Lambda) caps a single request body well below that, so **several-MB blobs are the realistic ceiling** for one call.
 
+### Moving files without the model
+
+`remember_blob` sends the file's Base64 bytes through the tool call, so the model carries every byte and large files hit the request-size ceiling. For images, these tools move the bytes directly instead:
+
+- [`blob_upload_url` + `blob_commit`](/tools/blob-upload-url): upload a file from disk with `curl` (clients with a shell, such as Claude Code)
+- [`blob_download_url`](/tools/blob-download-url): download a file memory to disk, including ones stored with `remember_blob`
+- [`share_file`](/tools/share-file): save an image from ChatGPT
+
+`remember_blob` sets no expiry (replacing a file keeps whatever expiry it already had), and each write records the file's SHA-256 for later download checks.
+
 ### Minimum renderable image size
 
 When you store an `image/*` blob and later `recall` it, the client renders the returned bytes through an image API (Anthropic's, for Claude clients) that **rejects images below roughly a few dozen pixels per side**. A **32×32 image (or larger) renders**; a degenerate fixture such as a 1×1 or 16×16 PNG is stored and returned **byte-exact** by Hive, but the consuming client reports `Error processing image`. This is a client/API minimum, **not** a Hive limit — store real, sensibly-sized images.
@@ -58,3 +68,5 @@ Binary memories are not embedded, so they generally won't appear in semantic sea
 - [`remember`](/tools/remember) — store text (handles large text transparently via S3)
 - [`recall`](/tools/recall) — retrieve any memory by key
 - [`list_memories`](/tools/list-memories) — list memories by tag (shows metadata for binary memories)
+- [`blob_upload_url` / `blob_commit`](/tools/blob-upload-url) — upload an image from disk without sending it through the model
+- [`blob_download_url`](/tools/blob-download-url) — download a binary memory to disk

@@ -250,6 +250,17 @@
             "default": "none",
             "title": "Token Endpoint Auth Method",
             "type": "string"
+          },
+          "workspace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace Id"
           }
         },
         "required": [
@@ -831,6 +842,44 @@
         ],
         "title": "ValidationError",
         "type": "object"
+      },
+      "WorkspaceTokenRequest": {
+        "description": "Request body for re-issuing a management JWT scoped to a workspace (#491).",
+        "properties": {
+          "workspace_id": {
+            "title": "Workspace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id"
+        ],
+        "title": "WorkspaceTokenRequest",
+        "type": "object"
+      },
+      "WorkspaceTokenResponse": {
+        "description": "A freshly issued workspace-scoped management JWT (#491).",
+        "properties": {
+          "token": {
+            "title": "Token",
+            "type": "string"
+          },
+          "workspace_id": {
+            "title": "Workspace Id",
+            "type": "string"
+          },
+          "workspace_role": {
+            "title": "Workspace Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "workspace_id",
+          "workspace_role"
+        ],
+        "title": "WorkspaceTokenResponse",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -849,7 +898,7 @@
   "paths": {
     "/api/account": {
       "delete": {
-        "description": "Permanently delete all data for the authenticated user: memories, OAuth clients, and the user record itself. Requires `confirm: true` in the request body. The deletion is recorded in an immutable audit log. This action cannot be undone.",
+        "description": "Permanently delete all data for the authenticated user: memories, OAuth clients, and the user record itself. Requires `confirm: true` in the request body. Blocked with 409 while the user is the sole owner of any shared workspace \u2014 transfer ownership or delete those workspaces first. The deletion is recorded in an immutable audit log. This action cannot be undone.",
         "operationId": "delete_account_api_account_delete",
         "requestBody": {
           "content": {
@@ -873,6 +922,9 @@
           },
           "404": {
             "description": "User not found"
+          },
+          "409": {
+            "description": "User is the sole owner of one or more shared workspaces"
           },
           "422": {
             "content": {
@@ -898,7 +950,7 @@
     },
     "/api/account/export": {
       "get": {
-        "description": "Stream a JSON document containing the authenticated user's profile, all their memories, OAuth clients, and recent activity log entries (90-day window, matching the retention policy). Satisfies GDPR Article 20 and CCPA \u00a71798.100 portability rights. Rate-limited to one export per 5 minutes per user.",
+        "description": "Stream a JSON document containing the authenticated user's profile, workspace memberships, memories, OAuth clients, and recent activity log entries (90-day window, matching the retention policy). The memories section covers the user's personal workspace in full plus memories the user personally authored in shared workspaces \u2014 other members' writes are excluded. Satisfies GDPR Article 20 and CCPA \u00a71798.100 portability rights. Rate-limited to one export per 5 minutes per user.",
         "operationId": "export_account_api_account_export_get",
         "responses": {
           "200": {
@@ -975,6 +1027,62 @@
           }
         ],
         "summary": "Personal usage analytics",
+        "tags": [
+          "account"
+        ]
+      }
+    },
+    "/api/account/workspace-token": {
+      "post": {
+        "description": "Issue a fresh management JWT carrying `workspace_id` and `workspace_role` claims for the requested workspace (#491). The caller must be a member of that workspace; the role claim is stamped from their membership record. The UI calls this when the user switches workspace and replaces its stored token with the result.",
+        "operationId": "issue_workspace_token_api_account_workspace_token_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceTokenResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not a member of the workspace"
+          },
+          "404": {
+            "description": "User or workspace not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Re-issue the management token scoped to a workspace",
         "tags": [
           "account"
         ]
@@ -1201,7 +1309,7 @@
     },
     "/api/admin/costs": {
       "get": {
-        "description": "Return AWS Cost Explorer monthly spend breakdown.\n\nAdmin-only. Results cached for 24 h.",
+        "description": "Return AWS Cost Explorer monthly spend breakdown.\n\nAdmin-only. Served from a DynamoDB-backed cache\n(``HIVE_COST_CACHE_TTL_SECONDS``, default 6 h).",
         "operationId": "get_costs_api_admin_costs_get",
         "responses": {
           "200": {
@@ -1519,7 +1627,7 @@
     },
     "/api/clients/{client_id}": {
       "delete": {
-        "description": "Permanently delete an OAuth client by its client ID. Non-admins can only delete their own clients.",
+        "description": "Permanently delete an OAuth client by its client ID and immediately revoke every access and refresh token issued to it. Non-admins can only delete their own clients.",
         "operationId": "delete_client_api_clients__client_id__delete",
         "parameters": [
           {

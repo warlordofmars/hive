@@ -61,6 +61,7 @@ def _create_table():
             {"AttributeName": "GSI4PK", "AttributeType": "S"},
             {"AttributeName": "GSI5PK", "AttributeType": "S"},
             {"AttributeName": "GSI5SK", "AttributeType": "S"},
+            {"AttributeName": "key_hash", "AttributeType": "S"},
         ],
         GlobalSecondaryIndexes=[
             {
@@ -91,6 +92,13 @@ def _create_table():
                 "KeySchema": [
                     {"AttributeName": "GSI5PK", "KeyType": "HASH"},
                     {"AttributeName": "GSI5SK", "KeyType": "RANGE"},
+                ],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+            {
+                "IndexName": "ApiKeyHashIndex",
+                "KeySchema": [
+                    {"AttributeName": "key_hash", "KeyType": "HASH"},
                 ],
                 "Projection": {"ProjectionType": "ALL"},
             },
@@ -463,6 +471,411 @@ class TestMemoryStorage:
         m = Memory(key="fresh", value="x", owner_client_id="c1")
         storage.put_memory(m)
         assert storage.list_memory_versions(m.memory_id) == []
+
+
+# ---------------------------------------------------------------------------
+# Atomic if-absent creation via key-claim items (#592)
+# ---------------------------------------------------------------------------
+
+
+class TestPutMemoryIfAbsent:
+    """put_memory_if_absent arbitrates concurrent same-key creates with a
+    conditional write on a KEYCLAIM item — the KeyIndex GSI can't enforce
+    uniqueness, and the META item's PK is a fresh surrogate UUID."""
+
+    @staticmethod
+    def _claim_item(storage, key):
+        resp = storage.table.get_item(Key={"PK": f"KEYCLAIM#{key}", "SK": "META"})
+        return resp.get("Item")
+
+    def test_creates_memory_and_claim_when_key_unclaimed(self, storage):
+        m = Memory(key="ifa", value="v1", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+        stored = storage.get_memory_by_key("ifa")
+        assert stored is not None
+        assert stored.value == "v1"
+        claim = self._claim_item(storage, "ifa")
+        assert claim is not None
+        assert claim["memory_id"] == m.memory_id
+        # Claims never carry TTL attributes — lifetime is decoupled
+        assert "ttl" not in claim
+        assert "expires_at" not in claim
+
+    def test_second_call_returns_false_and_does_not_overwrite(self, storage):
+        first = Memory(key="ifa-dupe", value="original", owner_client_id="c1")
+        assert storage.put_memory_if_absent(first) is True
+        second = Memory(key="ifa-dupe", value="usurper", owner_client_id="c2")
+        assert storage.put_memory_if_absent(second) is False
+        stored = storage.get_memory_by_key("ifa-dupe")
+        assert stored.value == "original"
+        assert stored.memory_id == first.memory_id
+        # The loser's memory was never written
+        assert storage.get_memory_by_id(second.memory_id) is None
+
+    def test_claim_write_is_conditional(self, storage):
+        """Pin the wire-level contract: the claim put carries
+        ``attribute_not_exists(PK)`` so a refactor can't silently drop the
+        atomicity (#592). DynamoDB's server-side serialisation of
+        conditional writes is what enforces single-create."""
+        from unittest.mock import MagicMock
+
+        captured: dict[str, object] = {}
+        original = storage.table.put_item
+
+        def _spy(**kwargs: object) -> object:
+            if "ConditionExpression" in kwargs and not captured:
+                captured.update(kwargs)
+            return original(**kwargs)
+
+        storage.table = MagicMock(wraps=storage.table)
+        storage.table.put_item.side_effect = _spy
+
+        m = Memory(key="ifa-cond", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+
+        assert captured["Item"]["PK"] == "KEYCLAIM#ifa-cond"
+        assert captured["Item"]["SK"] == "META"
+        expr = captured["ConditionExpression"].get_expression()
+        assert expr["operator"] == "attribute_not_exists"
+        assert expr["values"][0].name == "PK"
+
+    def test_claim_lifetime_is_decoupled_from_memory_ttl(self, storage):
+        """Claims never carry expires_at/ttl — liveness is resolved against
+        the memory item at conflict time, so a TTL later added, extended,
+        or removed via remember/the API can't strand or free the claim."""
+        from datetime import datetime, timedelta, timezone
+
+        expires = datetime.now(timezone.utc) + timedelta(hours=1)
+        m = Memory(key="ifa-ttl", value="v", owner_client_id="c1", expires_at=expires)
+        assert storage.put_memory_if_absent(m) is True
+        claim = self._claim_item(storage, "ifa-ttl")
+        assert "expires_at" not in claim
+        assert "ttl" not in claim
+
+    def test_expired_claim_is_taken_over(self, storage):
+        """A claim whose memory has expired reads as absent everywhere else,
+        so the stale-claim reclaim path lets a new create take it over."""
+        from datetime import datetime, timedelta, timezone
+
+        past = datetime.now(timezone.utc) - timedelta(hours=1)
+        stale = Memory(key="ifa-exp", value="old", owner_client_id="c1", expires_at=past)
+        assert storage.put_memory_if_absent(stale) is True
+        fresh = Memory(key="ifa-exp", value="new", owner_client_id="c1")
+        assert storage.put_memory_if_absent(fresh) is True
+        claim = self._claim_item(storage, "ifa-exp")
+        assert claim["memory_id"] == fresh.memory_id
+
+    def test_orphaned_claim_past_grace_is_reclaimed(self, storage):
+        """A claim with no backing memory older than the grace period is a
+        crashed-create orphan — the key self-heals on the next create."""
+        from datetime import timedelta
+
+        from hive.storage import _now
+
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-orphan",
+                "SK": "META",
+                "key": "ifa-orphan",
+                "memory_id": "gone-forever",
+                "created_at": (_now() - timedelta(seconds=120)).isoformat(),
+            }
+        )
+        m = Memory(key="ifa-orphan", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+        assert self._claim_item(storage, "ifa-orphan")["memory_id"] == m.memory_id
+        assert storage.get_memory_by_key("ifa-orphan").value == "v"
+
+    def test_orphaned_claim_within_grace_blocks(self, storage):
+        """A claim with no backing memory younger than the grace period may
+        belong to an in-flight create — it must not be stolen."""
+        from datetime import timedelta
+
+        from hive.storage import _now
+
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-inflight",
+                "SK": "META",
+                "key": "ifa-inflight",
+                "memory_id": "being-written",
+                "created_at": (_now() - timedelta(seconds=5)).isoformat(),
+            }
+        )
+        m = Memory(key="ifa-inflight", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is False
+        assert self._claim_item(storage, "ifa-inflight")["memory_id"] == "being-written"
+
+    def test_orphaned_claim_without_created_at_is_reclaimed(self, storage):
+        """A malformed claim missing created_at defaults to epoch age and is
+        immediately reclaimable rather than blocking the key forever."""
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-nodate",
+                "SK": "META",
+                "key": "ifa-nodate",
+                "memory_id": "gone",
+            }
+        )
+        m = Memory(key="ifa-nodate", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+
+    def test_orphaned_claim_without_memory_id_is_reclaimed(self, storage):
+        """A malformed claim missing memory_id degrades to stale (its key
+        self-heals) instead of raising KeyError in the reclaim path; the
+        conditional delete requires the attribute still absent so a claim
+        that changed hands is never cleared."""
+        from datetime import timedelta
+
+        from hive.storage import _now
+
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-noid",
+                "SK": "META",
+                "key": "ifa-noid",
+                "created_at": (_now() - timedelta(seconds=120)).isoformat(),
+            }
+        )
+        m = Memory(key="ifa-noid", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+        assert self._claim_item(storage, "ifa-noid")["memory_id"] == m.memory_id
+
+    def test_orphaned_claim_with_invalid_created_at_is_reclaimed(self, storage):
+        """A claim whose created_at is not parseable ISO-8601 degrades to
+        maximally old (reclaimable) instead of crashing the reclaim path and
+        leaving the key permanently blocked."""
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-badts",
+                "SK": "META",
+                "key": "ifa-badts",
+                "memory_id": "gone",
+                "created_at": "not-a-timestamp",
+            }
+        )
+        m = Memory(key="ifa-badts", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+
+    def test_orphaned_claim_with_naive_created_at_is_assumed_utc(self, storage):
+        """A timezone-naive created_at is assumed UTC — the aware-vs-naive
+        subtraction must never raise, and a recent naive timestamp still
+        counts as within the in-flight grace period."""
+        from datetime import datetime, timedelta, timezone
+
+        naive_recent = (
+            (datetime.now(timezone.utc) - timedelta(seconds=5)).replace(tzinfo=None).isoformat()
+        )
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-naive",
+                "SK": "META",
+                "key": "ifa-naive",
+                "memory_id": "being-written",
+                "created_at": naive_recent,
+            }
+        )
+        m = Memory(key="ifa-naive", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is False
+
+    def test_reclaim_reads_are_strongly_consistent(self, storage):
+        """Staleness must never be decided from an eventually-consistent
+        replica — a lagging read could miss a just-committed memory and
+        clear a live claim."""
+        from unittest.mock import MagicMock
+
+        first = Memory(key="ifa-consist", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(first) is True
+
+        calls: list[dict[str, object]] = []
+        original = storage.table.get_item
+
+        def _spy(**kwargs: object) -> object:
+            calls.append(kwargs)
+            return original(**kwargs)
+
+        storage.table = MagicMock(wraps=storage.table)
+        storage.table.get_item.side_effect = _spy
+
+        rival = Memory(key="ifa-consist", value="x", owner_client_id="c1")
+        assert storage.put_memory_if_absent(rival) is False
+        reclaim_reads = [
+            c for c in calls if str(c["Key"]["PK"]).startswith(("KEYCLAIM#", "MEMORY#"))
+        ]
+        assert len(reclaim_reads) >= 2
+        assert all(c.get("ConsistentRead") is True for c in reclaim_reads)
+
+    def test_reclaim_lost_conditional_delete_returns_false(self, storage):
+        """If the stale claim changes hands between the read and the
+        conditional delete, the reclaim backs off instead of clearing the
+        new owner's claim."""
+        from datetime import timedelta
+        from unittest.mock import MagicMock
+
+        from botocore.exceptions import ClientError
+
+        from hive.storage import _now
+
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-handoff",
+                "SK": "META",
+                "key": "ifa-handoff",
+                "memory_id": "gone",
+                "created_at": (_now() - timedelta(seconds=120)).isoformat(),
+            }
+        )
+        lost = ClientError(
+            error_response={"Error": {"Code": "ConditionalCheckFailedException"}},
+            operation_name="DeleteItem",
+        )
+        storage.table = MagicMock(wraps=storage.table)
+        storage.table.delete_item.side_effect = lost
+        m = Memory(key="ifa-handoff", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is False
+
+    def test_reclaim_unexpected_delete_error_reraises(self, storage):
+        from datetime import timedelta
+        from unittest.mock import MagicMock
+
+        from botocore.exceptions import ClientError
+
+        from hive.storage import _now
+
+        storage.table.put_item(
+            Item={
+                "PK": "KEYCLAIM#ifa-delerr",
+                "SK": "META",
+                "key": "ifa-delerr",
+                "memory_id": "gone",
+                "created_at": (_now() - timedelta(seconds=120)).isoformat(),
+            }
+        )
+        throttled = ClientError(
+            error_response={"Error": {"Code": "ProvisionedThroughputExceededException"}},
+            operation_name="DeleteItem",
+        )
+        storage.table = MagicMock(wraps=storage.table)
+        storage.table.delete_item.side_effect = throttled
+        m = Memory(key="ifa-delerr", value="v", owner_client_id="c1")
+        with pytest.raises(ClientError):
+            storage.put_memory_if_absent(m)
+
+    def test_reclaim_vanished_claim_retries_put(self, storage):
+        """If the claim disappears between the lost put and the resolution
+        read (e.g. a concurrent forget released it), the conditional put is
+        retried once and wins."""
+        m = Memory(key="ifa-vanished", value="v", owner_client_id="c1")
+        assert storage._reclaim_stale_key(m) is True
+        assert self._claim_item(storage, "ifa-vanished")["memory_id"] == m.memory_id
+
+    def test_live_ttl_claim_still_blocks(self, storage):
+        from datetime import datetime, timedelta, timezone
+
+        future = datetime.now(timezone.utc) + timedelta(hours=1)
+        live = Memory(key="ifa-live", value="v", owner_client_id="c1", expires_at=future)
+        assert storage.put_memory_if_absent(live) is True
+        rival = Memory(key="ifa-live", value="x", owner_client_id="c1")
+        assert storage.put_memory_if_absent(rival) is False
+
+    def test_failed_memory_write_rolls_back_claim(self, storage):
+        from unittest.mock import patch
+
+        m = Memory(key="ifa-rollback", value="v", owner_client_id="c1")
+        with (
+            patch.object(storage.__class__, "put_memory", side_effect=ValueError("too big")),
+            pytest.raises(ValueError, match="too big"),
+        ):
+            storage.put_memory_if_absent(m)
+        assert self._claim_item(storage, "ifa-rollback") is None
+        # The key is not poisoned — a subsequent create succeeds
+        retry = Memory(key="ifa-rollback", value="v2", owner_client_id="c1")
+        assert storage.put_memory_if_absent(retry) is True
+
+    def test_unexpected_client_error_reraises(self, storage):
+        """Only ConditionalCheckFailedException maps to False — anything else
+        bubbles up so genuine AWS failures aren't masked as 'exists'."""
+        from unittest.mock import MagicMock
+
+        from botocore.exceptions import ClientError
+
+        throttled = ClientError(
+            error_response={"Error": {"Code": "ProvisionedThroughputExceededException"}},
+            operation_name="PutItem",
+        )
+        storage.table = MagicMock(wraps=storage.table)
+        storage.table.put_item.side_effect = throttled
+        m = Memory(key="ifa-throttle", value="v", owner_client_id="c1")
+        with pytest.raises(ClientError):
+            storage.put_memory_if_absent(m)
+
+    def test_delete_memory_releases_claim(self, storage):
+        m = Memory(key="ifa-del", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+        assert storage.delete_memory(m.memory_id) is True
+        assert self._claim_item(storage, "ifa-del") is None
+        recreated = Memory(key="ifa-del", value="v2", owner_client_id="c1")
+        assert storage.put_memory_if_absent(recreated) is True
+
+    def test_delete_memory_without_claim_is_a_noop_release(self, storage):
+        m = Memory(key="ifa-noclaim", value="v", owner_client_id="c1")
+        storage.put_memory(m)  # plain create path — no claim written
+        assert self._claim_item(storage, "ifa-noclaim") is None
+        assert storage.delete_memory(m.memory_id) is True
+
+    def test_delete_of_duplicate_key_memory_preserves_other_claim(self, storage):
+        """Claim release is conditional on the owning memory_id: with
+        duplicate same-key memories (possible via non-if-absent paths or the
+        pre-#592 race), deleting one must not clear the claim that protects
+        the other, still-live memory."""
+        claimed = Memory(key="ifa-dupe-del", value="claimed", owner_client_id="c1")
+        assert storage.put_memory_if_absent(claimed) is True
+        # Simulate a duplicate created through a claim-less path
+        rogue = Memory(key="ifa-dupe-del", value="rogue", owner_client_id="c1")
+        storage.put_memory(rogue)
+
+        assert storage.delete_memory(rogue.memory_id) is True
+        # The claim still belongs to the if-absent memory
+        assert self._claim_item(storage, "ifa-dupe-del")["memory_id"] == claimed.memory_id
+
+        assert storage.delete_memory(claimed.memory_id) is True
+        assert self._claim_item(storage, "ifa-dupe-del") is None
+
+    def test_release_key_claim_failure_does_not_fail_delete(self, storage):
+        """Claim cleanup is best-effort: a throttled release must not turn a
+        successful memory delete into an error — the surviving claim
+        self-heals via the next delete or the grace-based reclaim."""
+        from unittest.mock import MagicMock
+
+        from botocore.exceptions import ClientError
+
+        m = Memory(key="ifa-relerr", value="v", owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+
+        throttled = ClientError(
+            error_response={"Error": {"Code": "ProvisionedThroughputExceededException"}},
+            operation_name="DeleteItem",
+        )
+        original = storage.table.delete_item
+
+        def _fail_claim_delete(**kwargs: object) -> object:
+            if str(kwargs["Key"]["PK"]).startswith("KEYCLAIM#"):
+                raise throttled
+            return original(**kwargs)
+
+        storage.table = MagicMock(wraps=storage.table)
+        storage.table.delete_item.side_effect = _fail_claim_delete
+
+        assert storage.delete_memory(m.memory_id) is True
+        assert storage.get_memory_by_key("ifa-relerr") is None
+
+    def test_delete_memories_by_tag_releases_claims(self, storage):
+        m = Memory(key="ifa-tagged", value="v", tags=["t592"], owner_client_id="c1")
+        assert storage.put_memory_if_absent(m) is True
+        assert storage.delete_memories_by_tag("t592", owner_client_id="c1") == 1
+        assert self._claim_item(storage, "ifa-tagged") is None
+        recreated = Memory(key="ifa-tagged", value="v2", tags=["t592"], owner_client_id="c1")
+        assert storage.put_memory_if_absent(recreated) is True
 
 
 # ---------------------------------------------------------------------------
@@ -2089,6 +2502,31 @@ class TestHydrateMemoryIds:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture()
+def storage_no_apikey_index():
+    """HiveStorage on a table without ApiKeyHashIndex — legacy-schema table.
+
+    Exercises the graceful-degradation path of get_api_key_by_hash: the GSI
+    query fails with a real ValidationException and the lookup must fall
+    back to the legacy full-table scan.
+    """
+    with mock_aws():
+        ddb = boto3.client("dynamodb", region_name="us-east-1")
+        ddb.create_table(
+            TableName="hive-test-noidx",
+            KeySchema=[
+                {"AttributeName": "PK", "KeyType": "HASH"},
+                {"AttributeName": "SK", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "PK", "AttributeType": "S"},
+                {"AttributeName": "SK", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        yield HiveStorage(table_name="hive-test-noidx", region="us-east-1")
+
+
 class TestApiKeyStorage:
     def _key(self, owner_user_id: str = "u1", name: str = "test") -> ApiKey:
         return ApiKey(owner_user_id=owner_user_id, name=name, key_hash="hash-" + name)
@@ -2113,6 +2551,136 @@ class TestApiKeyStorage:
 
     def test_get_by_hash_not_found(self, storage):
         assert storage.get_api_key_by_hash("nonexistent-hash") is None
+
+    def test_get_by_hash_queries_gsi_not_scan(self, storage):
+        """The lookup must hit ApiKeyHashIndex — never scan when the GSI works."""
+        from unittest.mock import patch
+
+        k = self._key()
+        storage.put_api_key(k)
+        with patch.object(storage.table, "scan") as mock_scan:
+            found = storage.get_api_key_by_hash("hash-test")
+        assert found is not None
+        assert found.key_id == k.key_id
+        mock_scan.assert_not_called()
+
+    def test_get_by_hash_ignores_non_apikey_items_in_index(self, storage):
+        """A foreign item carrying key_hash (invariant breach) is treated as a miss."""
+        storage.table.put_item(Item={"PK": "OTHER#rogue", "SK": "META", "key_hash": "hash-rogue"})
+        assert storage.get_api_key_by_hash("hash-rogue") is None
+
+    def test_get_by_hash_paginates_past_foreign_items(self, storage):
+        """A real key sharing the partition with a foreign item is still found.
+
+        Limit=1 + FilterExpression means the first page can come back empty
+        (DynamoDB applies Limit before the filter); the pagination loop must
+        keep going until it reaches the genuine API key item.
+        """
+        storage.table.put_item(Item={"PK": "OTHER#rogue", "SK": "META", "key_hash": "hash-mixed"})
+        k = ApiKey(owner_user_id="u1", name="mixed", key_hash="hash-mixed")
+        storage.put_api_key(k)
+        found = storage.get_api_key_by_hash("hash-mixed")
+        assert found is not None
+        assert found.key_id == k.key_id
+
+    def test_get_by_hash_follows_last_evaluated_key(self, storage):
+        """An empty-but-truncated page (Limit applied before the filter) keeps paging."""
+        from unittest.mock import patch
+
+        k = self._key("u1", "paged")
+        pages = [
+            {"Items": [], "LastEvaluatedKey": {"key_hash": "hash-paged"}},
+            {"Items": [k.to_dynamo()]},
+        ]
+        with patch.object(storage.table, "query", side_effect=pages) as mock_query:
+            found = storage.get_api_key_by_hash("hash-paged")
+        assert found is not None
+        assert found.key_id == k.key_id
+        assert mock_query.call_count == 2
+        assert mock_query.call_args_list[1].kwargs["ExclusiveStartKey"] == {
+            "key_hash": "hash-paged"
+        }
+
+    def test_get_by_hash_falls_back_when_index_missing(self, storage_no_apikey_index):
+        """A table without the GSI (legacy schema / backfilling) still resolves keys."""
+        k = self._key()
+        storage_no_apikey_index.put_api_key(k)
+        found = storage_no_apikey_index.get_api_key_by_hash("hash-test")
+        assert found is not None
+        assert found.key_id == k.key_id
+
+    def test_get_by_hash_fallback_not_found(self, storage_no_apikey_index):
+        assert storage_no_apikey_index.get_api_key_by_hash("nonexistent-hash") is None
+
+    def test_get_by_hash_falls_back_on_resource_not_found(self, storage):
+        """ResourceNotFoundException from the GSI query also triggers the scan."""
+        from unittest.mock import patch
+
+        from botocore.exceptions import ClientError
+
+        k = self._key()
+        storage.put_api_key(k)
+        with patch.object(
+            storage.table,
+            "query",
+            side_effect=ClientError(
+                {"Error": {"Code": "ResourceNotFoundException", "Message": "no index"}},
+                "Query",
+            ),
+        ):
+            found = storage.get_api_key_by_hash("hash-test")
+        assert found is not None
+        assert found.key_id == k.key_id
+
+    def test_scan_fallback_follows_last_evaluated_key(self, storage):
+        """The fallback scan pages past empty filtered pages — it must not false-negative."""
+        from unittest.mock import patch
+
+        k = self._key("u1", "scanpage")
+        pages = [
+            {"Items": [], "LastEvaluatedKey": {"PK": "x", "SK": "y"}},
+            {"Items": [k.to_dynamo()]},
+        ]
+        with patch.object(storage.table, "scan", side_effect=pages) as mock_scan:
+            found = storage._scan_api_key_by_hash("hash-scanpage")
+        assert found is not None
+        assert found.key_id == k.key_id
+        assert mock_scan.call_count == 2
+        assert mock_scan.call_args_list[1].kwargs["ExclusiveStartKey"] == {"PK": "x", "SK": "y"}
+
+    def test_list_for_user_follows_last_evaluated_key(self, storage):
+        """list_api_keys_for_user aggregates keys across scan pages."""
+        from unittest.mock import patch
+
+        k1 = self._key("u9", "page1")
+        k2 = self._key("u9", "page2")
+        pages = [
+            {"Items": [k1.to_dynamo()], "LastEvaluatedKey": {"PK": "x", "SK": "y"}},
+            {"Items": [k2.to_dynamo()]},
+        ]
+        with patch.object(storage.table, "scan", side_effect=pages) as mock_scan:
+            result = storage.list_api_keys_for_user("u9")
+        assert {k.name for k in result} == {"page1", "page2"}
+        assert mock_scan.call_count == 2
+
+    def test_get_by_hash_reraises_unrelated_errors(self, storage):
+        """Only index-unavailable errors degrade to a scan — others propagate."""
+        from unittest.mock import patch
+
+        from botocore.exceptions import ClientError
+
+        with (
+            patch.object(
+                storage.table,
+                "query",
+                side_effect=ClientError(
+                    {"Error": {"Code": "InternalServerError", "Message": "boom"}},
+                    "Query",
+                ),
+            ),
+            pytest.raises(ClientError),
+        ):
+            storage.get_api_key_by_hash("hash-test")
 
     def test_list_for_user(self, storage):
         k1 = self._key("u1", "key1")
@@ -2520,6 +3088,33 @@ class TestInviteStorage:
     def test_delete_nonexistent_returns_false(self, storage):
         assert storage.delete_invite("no-such-invite") is False
 
+    def test_claim_invite_consumes_once(self, storage):
+        inv = self._invite()
+        storage.put_invite(inv)
+        assert storage.claim_invite(inv.invite_id) is True
+        assert storage.get_invite(inv.invite_id) is None
+        # A second claim loses — the conditional delete fails.
+        assert storage.claim_invite(inv.invite_id) is False
+
+    def test_claim_invite_missing_returns_false(self, storage):
+        assert storage.claim_invite("no-such-invite") is False
+
+    def test_claim_invite_reraises_unexpected_client_error(self, storage):
+        """Non-ConditionalCheck ClientErrors must propagate."""
+        from unittest.mock import patch
+
+        from botocore.exceptions import ClientError
+
+        error = ClientError(
+            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": ""}},
+            "DeleteItem",
+        )
+        with (
+            patch.object(storage.table, "delete_item", side_effect=error),
+            pytest.raises(ClientError),
+        ):
+            storage.claim_invite("any-invite")
+
     def test_list_pending_invites_for_email_filters_by_email(self, storage):
         a = self._invite(email="a@example.com")
         b = self._invite(email="b@example.com")
@@ -2601,6 +3196,72 @@ class TestInviteStorage:
         assert mock_scan.call_count == 2
 
 
+class TestIterMemoriesForExport:
+    """Single-scan union backing the GDPR export (#495)."""
+
+    def test_unions_authored_and_workspace_memories(self, storage):
+        mine_shared = Memory(
+            key="mine-shared",
+            value="v",
+            owner_client_id="c1",
+            owner_user_id="u1",
+            workspace_id="ws-shared",
+        )
+        theirs_personal = Memory(
+            key="theirs-personal",
+            value="v",
+            owner_client_id="c2",
+            owner_user_id="u2",
+            workspace_id="ws-personal",
+        )
+        theirs_shared = Memory(
+            key="theirs-shared",
+            value="v",
+            owner_client_id="c2",
+            owner_user_id="u2",
+            workspace_id="ws-shared",
+        )
+        legacy_mine = Memory(key="legacy", value="v", owner_client_id="c1", owner_user_id="u1")
+        for m in (mine_shared, theirs_personal, theirs_shared, legacy_mine):
+            storage.put_memory(m)
+        keys = {m.key for m in storage.iter_memories_for_export("u1", ["ws-personal"])}
+        assert keys == {"mine-shared", "theirs-personal", "legacy"}
+
+    def test_authored_in_personal_workspace_yields_once(self, storage):
+        both = Memory(
+            key="both", value="v", owner_client_id="c1", owner_user_id="u1", workspace_id="ws-p"
+        )
+        storage.put_memory(both)
+        results = list(storage.iter_memories_for_export("u1", ["ws-p"]))
+        assert [m.key for m in results] == ["both"]
+
+    def test_empty_workspace_list_returns_only_authored(self, storage):
+        mine = Memory(key="mine", value="v", owner_client_id="c1", owner_user_id="u1")
+        theirs = Memory(
+            key="theirs", value="v", owner_client_id="c2", owner_user_id="u2", workspace_id="ws-x"
+        )
+        storage.put_memory(mine)
+        storage.put_memory(theirs)
+        keys = [m.key for m in storage.iter_memories_for_export("u1", [])]
+        assert keys == ["mine"]
+
+    def test_paginates(self, storage):
+        """Covers the LastEvaluatedKey continuation path."""
+        from unittest.mock import patch
+
+        m1 = Memory(key="m1", value="v", owner_client_id="c1", owner_user_id="u1")
+        m2 = Memory(key="m2", value="v", owner_client_id="c1", owner_user_id="u1")
+        page1 = {
+            "Items": [m1.to_dynamo_meta()],
+            "LastEvaluatedKey": {"PK": f"MEMORY#{m1.memory_id}", "SK": "META"},
+        }
+        page2 = {"Items": [m2.to_dynamo_meta()]}
+        with patch.object(storage.table, "scan", side_effect=[page1, page2]) as mock_scan:
+            memories = list(storage.iter_memories_for_export("u1", []))
+        assert {m.key for m in memories} == {"m1", "m2"}
+        assert mock_scan.call_count == 2
+
+
 class TestWorkspaceIdFiltering:
     """Covers the new workspace_id filter on existing list / count methods."""
 
@@ -2675,6 +3336,130 @@ class TestWorkspaceIdFiltering:
         assert [c.client_name for c in clients] == ["A"]
 
 
+class TestWorkspaceScopedFiltering:
+    """The ``workspace_scoped=True`` compat filter used by the MCP tool
+    handlers (#493): stamped-foreign memories are dropped, unstamped
+    (pre-migration) memories stay visible, and a ``None`` workspace fails
+    closed to unstamped memories only.
+    """
+
+    def _seed(self, storage):
+        own = Memory(
+            key="own",
+            value="v",
+            owner_client_id="c1",
+            owner_user_id="u1",
+            workspace_id="ws-a",
+            tags=["shared"],
+        )
+        foreign = Memory(
+            key="foreign",
+            value="v",
+            owner_client_id="c2",
+            owner_user_id="u1",
+            workspace_id="ws-b",
+            tags=["shared"],
+        )
+        legacy = Memory(
+            key="legacy",
+            value="v",
+            owner_client_id="c1",
+            owner_user_id="u1",
+            tags=["shared"],
+        )
+        for m in (own, foreign, legacy):
+            storage.put_memory(m)
+        return own, foreign, legacy
+
+    def test_consistent_path_scoped_keeps_unstamped_drops_foreign(self, storage):
+        own, foreign, legacy = self._seed(storage)
+        items, _ = storage.list_memories_by_tag(
+            "shared", owner_user_id="u1", workspace_id="ws-a", workspace_scoped=True
+        )
+        keys = {m.key for m in items}
+        assert keys == {"own", "legacy"}
+
+    def test_consistent_path_scoped_none_workspace_fails_closed(self, storage):
+        self._seed(storage)
+        items, _ = storage.list_memories_by_tag(
+            "shared", owner_user_id="u1", workspace_id=None, workspace_scoped=True
+        )
+        assert {m.key for m in items} == {"legacy"}
+
+    def test_gsi_path_scoped_keeps_unstamped_drops_foreign(self, storage):
+        self._seed(storage)
+        # No owner_user_id — exercises the TagIndex GSI branch of the filter.
+        items, _ = storage.list_memories_by_tag(
+            "shared", workspace_id="ws-a", workspace_scoped=True
+        )
+        assert {m.key for m in items} == {"own", "legacy"}
+
+    def test_exact_match_default_still_drops_unstamped(self, storage):
+        self._seed(storage)
+        # Without workspace_scoped the literal filter applies: only ws-a rows.
+        items, _ = storage.list_memories_by_tag("shared", owner_user_id="u1", workspace_id="ws-a")
+        assert {m.key for m in items} == {"own"}
+
+    def test_delete_by_tag_scoped_spares_foreign_workspace(self, storage):
+        own, foreign, legacy = self._seed(storage)
+        deleted = storage.delete_memories_by_tag(
+            "shared", owner_user_id="u1", workspace_id="ws-a", workspace_scoped=True
+        )
+        assert deleted == 2
+        assert storage.get_memory_by_id(own.memory_id) is None
+        assert storage.get_memory_by_id(legacy.memory_id) is None
+        assert storage.get_memory_by_id(foreign.memory_id) is not None
+
+
+class TestListDistinctTagsWorkspaceScoped:
+    """list_distinct_tags workspace filtering via stamped USERTAG items (#493)."""
+
+    def _seed(self, storage):
+        storage.put_memory(
+            Memory(
+                key="own",
+                value="v",
+                owner_client_id="c1",
+                owner_user_id="u1",
+                workspace_id="ws-a",
+                tags=["tag-a"],
+            )
+        )
+        storage.put_memory(
+            Memory(
+                key="foreign",
+                value="v",
+                owner_client_id="c2",
+                owner_user_id="u1",
+                workspace_id="ws-b",
+                tags=["tag-b"],
+            )
+        )
+        storage.put_memory(
+            Memory(
+                key="legacy",
+                value="v",
+                owner_client_id="c1",
+                owner_user_id="u1",
+                tags=["tag-legacy"],
+            )
+        )
+
+    def test_scoped_hides_foreign_workspace_tags(self, storage):
+        self._seed(storage)
+        tags = storage.list_distinct_tags("u1", "ws-a", workspace_scoped=True)
+        assert tags == ["tag-a", "tag-legacy"]
+
+    def test_scoped_none_workspace_fails_closed_to_unstamped(self, storage):
+        self._seed(storage)
+        tags = storage.list_distinct_tags("u1", None, workspace_scoped=True)
+        assert tags == ["tag-legacy"]
+
+    def test_unscoped_default_returns_account_wide_tags(self, storage):
+        self._seed(storage)
+        assert storage.list_distinct_tags("u1") == ["tag-a", "tag-b", "tag-legacy"]
+
+
 class TestRevokeAllTokens:
     """Bulk token revocation used by the workspaces migration (#490)."""
 
@@ -2722,3 +3507,408 @@ class TestRevokeAllTokens:
         ):
             assert storage.revoke_all_tokens() == 2
         assert upd.call_count == 2
+
+
+def _issue_token(storage, client_id: str, token_type=TokenType.access):
+    from datetime import datetime, timedelta, timezone
+
+    from hive.models import Token
+
+    now = datetime.now(timezone.utc)
+    token = Token(
+        client_id=client_id,
+        scope="memories:read",
+        token_type=token_type,
+        issued_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+    storage.put_token(token)
+    return token
+
+
+class TestDeleteTokensForClients:
+    """Bulk token deletion used by account deletion (#588)."""
+
+    def test_deletes_access_and_refresh_tokens_for_given_clients(self, storage):
+        access = _issue_token(storage, "c1")
+        refresh = _issue_token(storage, "c1", token_type=TokenType.refresh)
+        other = _issue_token(storage, "c2")
+
+        assert storage.delete_tokens_for_clients({"c1"}) == 2
+        assert storage.get_token(access.jti) is None
+        assert storage.get_token(refresh.jti) is None
+        # Another client's token must survive
+        assert storage.get_token(other.jti) is not None
+
+    def test_empty_client_set_is_a_noop(self, storage):
+        token = _issue_token(storage, "c1")
+        assert storage.delete_tokens_for_clients(set()) == 0
+        assert storage.get_token(token.jti) is not None
+
+    def test_paginates(self, storage):
+        from unittest.mock import patch
+
+        page1 = {
+            "Items": [{"PK": "TOKEN#t1", "client_id": "c1"}],
+            "LastEvaluatedKey": {"PK": "TOKEN#t1", "SK": "META"},
+        }
+        page2 = {
+            "Items": [
+                {"PK": "TOKEN#t2", "client_id": "c1"},
+                {"PK": "TOKEN#t3", "client_id": "someone-else"},
+            ]
+        }
+        with patch.object(storage.table, "scan", side_effect=[page1, page2]) as scan:
+            assert storage.delete_tokens_for_clients({"c1"}) == 2
+        assert "ExclusiveStartKey" in scan.call_args_list[1].kwargs
+        # Security-critical sweep must be strongly consistent — an
+        # eventually-consistent scan could miss just-minted tokens
+        assert scan.call_args_list[0].kwargs["ConsistentRead"] is True
+
+    def test_row_without_client_id_is_skipped(self, storage):
+        from unittest.mock import patch
+
+        page = {"Items": [{"PK": "TOKEN#orphan"}, {"PK": "TOKEN#t1", "client_id": "c1"}]}
+        with patch.object(storage.table, "scan", side_effect=[page]):
+            assert storage.delete_tokens_for_clients({"c1"}) == 1
+
+
+class TestDeleteUserDataRevokesTokens:
+    """Account deletion must revoke the user's outstanding tokens (#588)."""
+
+    @staticmethod
+    def _make_user_with_client(storage, user_id: str):
+        storage.put_user(
+            User(user_id=user_id, email=f"{user_id}@example.com", display_name=user_id)
+        )
+        client = OAuthClient(client_name=f"{user_id}-client", owner_user_id=user_id)
+        storage.put_client(client)
+        return client
+
+    def test_deletes_tokens_for_the_users_clients_only(self, storage):
+        client_a = self._make_user_with_client(storage, "user-a")
+        client_b = self._make_user_with_client(storage, "user-b")
+
+        a_access = _issue_token(storage, client_a.client_id)
+        a_refresh = _issue_token(storage, client_a.client_id, token_type=TokenType.refresh)
+        b_access = _issue_token(storage, client_b.client_id)
+
+        counts = storage.delete_user_data("user-a")
+
+        assert counts["deleted_clients"] == 1
+        assert counts["deleted_tokens"] == 2
+        assert storage.get_token(a_access.jti) is None
+        assert storage.get_token(a_refresh.jti) is None
+        # The other user's client and token are untouched
+        assert storage.get_token(b_access.jti) is not None
+        assert storage.get_client(client_b.client_id) is not None
+
+    def test_user_without_clients_reports_zero_tokens(self, storage):
+        storage.put_user(User(user_id="user-c", email="c@example.com", display_name="C"))
+        stray = _issue_token(storage, "unrelated-client")
+
+        counts = storage.delete_user_data("user-c")
+
+        assert counts == {"deleted_memories": 0, "deleted_clients": 0, "deleted_tokens": 0}
+        assert storage.get_token(stray.jti) is not None
+
+    def test_token_minted_during_deletion_is_caught_by_second_sweep(self, storage):
+        from unittest.mock import patch
+
+        client = self._make_user_with_client(storage, "user-r")
+        _issue_token(storage, client.client_id)
+
+        real_delete_client = storage.delete_client
+        late_tokens = []
+
+        def _delete_client_with_race(client_id):
+            # Simulate a concurrent refresh grant minting a token after the
+            # first sweep has already run but before the client is deleted.
+            late_tokens.append(_issue_token(storage, client_id))
+            return real_delete_client(client_id)
+
+        with patch.object(storage, "delete_client", side_effect=_delete_client_with_race):
+            counts = storage.delete_user_data("user-r")
+
+        assert counts["deleted_tokens"] == 2
+        assert storage.get_token(late_tokens[0].jti) is None
+
+
+class TestCostCacheStorage:
+    """COST_CACHE# read/write for the Cost Explorer cache (#578)."""
+
+    def test_put_and_get_roundtrip(self, storage):
+        payload = {"currency": "USD", "monthly": [{"period": "2026-06-01", "total": 1.23}]}
+        storage.put_cost_cache("hash-1", {"Granularity": "MONTHLY"}, payload, ttl_seconds=60)
+
+        assert storage.get_cost_cache("hash-1") == payload
+
+    def test_item_shape_matches_design(self, storage):
+        import json as json_mod
+        import time as time_mod
+
+        storage.put_cost_cache("hash-shape", {"q": 1}, {"data": True}, ttl_seconds=300)
+
+        item = storage.table.get_item(Key={"PK": "COST_CACHE#hash-shape", "SK": "META"})["Item"]
+        assert item["SK"] == "META"
+        assert json_mod.loads(item["query_params"]) == {"q": 1}
+        assert json_mod.loads(item["response"]) == {"data": True}
+        assert "cached_at" in item
+        # ttl uses the table's configured TTL attribute name so DynamoDB
+        # auto-expires the item.
+        assert int(item["ttl"]) == pytest.approx(time_mod.time() + 300, abs=30)
+
+    def test_get_missing_returns_none(self, storage):
+        assert storage.get_cost_cache("no-such-hash") is None
+
+    def test_expired_entry_returns_none(self, storage):
+        # DynamoDB's TTL sweep is lazy — the read path must enforce expiry
+        # itself. A ttl in the past reads as a miss even though the item
+        # is still physically present.
+        storage.put_cost_cache("hash-expired", {}, {"stale": True}, ttl_seconds=-10)
+
+        assert storage.get_cost_cache("hash-expired") is None
+
+    def test_corrupt_response_returns_none(self, storage):
+        storage.table.put_item(
+            Item={
+                "PK": "COST_CACHE#hash-corrupt",
+                "SK": "META",
+                "response": "{not-valid-json",
+                "ttl": 9999999999,
+            }
+        )
+
+        assert storage.get_cost_cache("hash-corrupt") is None
+
+    def test_non_dict_payload_returns_none(self, storage):
+        storage.table.put_item(
+            Item={
+                "PK": "COST_CACHE#hash-list",
+                "SK": "META",
+                "response": '["valid", "json", "wrong", "shape"]',
+                "ttl": 9999999999,
+            }
+        )
+
+        assert storage.get_cost_cache("hash-list") is None
+
+    def test_missing_ttl_attribute_returns_none(self, storage):
+        # An item written without a ttl can never be auto-expired by
+        # DynamoDB — treat it as unreadable rather than serving it forever.
+        storage.table.put_item(Item={"PK": "COST_CACHE#hash-nottl", "SK": "META", "response": "{}"})
+
+        assert storage.get_cost_cache("hash-nottl") is None
+
+    def test_get_swallows_dynamo_errors(self, storage):
+        from unittest.mock import patch
+
+        with patch.object(storage, "table") as table:
+            table.get_item.side_effect = RuntimeError("dynamo down")
+            assert storage.get_cost_cache("hash-err") is None
+
+    def test_put_swallows_dynamo_errors(self, storage):
+        from unittest.mock import patch
+
+        with patch.object(storage, "table") as table:
+            table.put_item.side_effect = RuntimeError("dynamo down")
+            # Must not raise — the caller already holds the live CE data.
+            storage.put_cost_cache("hash-err", {}, {"x": 1}, ttl_seconds=60)
+
+
+# ---------------------------------------------------------------------------
+# Workspace auth foundation (#491) — client workspace binding, Personal
+# workspace resolution, and workspace-stamped tokens
+# ---------------------------------------------------------------------------
+
+
+class TestClientWorkspaceAtomicBind:
+    """#491 — binding a DCR client to a workspace is first-bind-wins and atomic,
+    mirroring `bind_client_owner`."""
+
+    def test_first_bind_sets_workspace(self, storage):
+        client = OAuthClient(client_name="WS Bind Me")
+        storage.put_client(client)
+        assert storage.bind_client_workspace(client.client_id, "ws-1") is True
+        assert storage.get_client(client.client_id).workspace_id == "ws-1"
+
+    def test_second_bind_returns_false_and_keeps_workspace(self, storage):
+        client = OAuthClient(client_name="WS Bind Once")
+        storage.put_client(client)
+        assert storage.bind_client_workspace(client.client_id, "ws-1") is True
+        assert storage.bind_client_workspace(client.client_id, "ws-2") is False
+        assert storage.get_client(client.client_id).workspace_id == "ws-1"
+
+    def test_explicit_dcr_binding_is_not_overwritten(self, storage):
+        client = OAuthClient(client_name="WS Pre-bound", workspace_id="ws-dcr")
+        storage.put_client(client)
+        assert storage.bind_client_workspace(client.client_id, "ws-other") is False
+        assert storage.get_client(client.client_id).workspace_id == "ws-dcr"
+
+    def test_bind_missing_client_returns_false(self, storage):
+        assert storage.bind_client_workspace("never-registered", "ws-1") is False
+        assert storage.get_client("never-registered") is None
+
+    def test_unexpected_client_error_reraises(self, storage):
+        from unittest.mock import patch
+
+        from botocore.exceptions import ClientError
+
+        err = ClientError(
+            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}},
+            "UpdateItem",
+        )
+        with (
+            patch.object(storage.table, "update_item", side_effect=err),
+            pytest.raises(ClientError),
+        ):
+            storage.bind_client_workspace("client-x", "ws-1")
+
+
+class TestPersonalWorkspace:
+    def _user(self, user_id="pw-user-1", email="pw@example.com") -> User:
+        return User(user_id=user_id, email=email, display_name="PW")
+
+    def test_get_returns_none_when_absent(self, storage):
+        assert storage.get_personal_workspace("nobody") is None
+
+    def test_ensure_creates_deterministic_workspace_with_owner_member(self, storage):
+        user = self._user()
+        workspace = storage.ensure_personal_workspace(user)
+        assert workspace.workspace_id == f"personal-{user.user_id}"
+        assert workspace.name == "pw@example.com's Personal"
+        assert workspace.is_personal is True
+        assert workspace.owner_user_id == user.user_id
+        member = storage.get_workspace_member(workspace.workspace_id, user.user_id)
+        assert member is not None
+        assert member.role is WorkspaceRole.owner
+
+    def test_ensure_is_idempotent(self, storage):
+        user = self._user()
+        first = storage.ensure_personal_workspace(user)
+        second = storage.ensure_personal_workspace(user)
+        assert second.workspace_id == first.workspace_id
+        assert [w.workspace_id for w in storage.list_workspaces_for_user(user.user_id)] == [
+            first.workspace_id
+        ]
+
+    def test_ensure_repairs_missing_owner_membership(self, storage):
+        """A Personal workspace META without its owner MEMBER row (partial
+        prior write) is repaired on the next ensure call rather than left to
+        break membership-dependent auth flows."""
+        user = self._user(user_id="partial-user")
+        storage.put_workspace(
+            Workspace(
+                workspace_id=f"personal-{user.user_id}",
+                name="pw@example.com's Personal",
+                owner_user_id=user.user_id,
+                is_personal=True,
+            )
+        )
+        assert storage.get_workspace_member(f"personal-{user.user_id}", user.user_id) is None
+
+        workspace = storage.ensure_personal_workspace(user)
+        assert workspace.workspace_id == f"personal-{user.user_id}"
+        member = storage.get_workspace_member(workspace.workspace_id, user.user_id)
+        assert member is not None
+        assert member.role is WorkspaceRole.owner
+
+    def test_ensure_repairs_non_owner_membership_role(self, storage):
+        """Personal-workspace invariant: the owner's MEMBER row always carries
+        role=owner — a drifted role is repaired (preserving joined_at) so the
+        login and workspace-token paths stamp consistent claims."""
+        user = self._user(user_id="drifted-role-user")
+        workspace = storage.ensure_personal_workspace(user)
+        storage.add_workspace_member(workspace.workspace_id, user.user_id, WorkspaceRole.member)
+
+        storage.ensure_personal_workspace(user)
+        member = storage.get_workspace_member(workspace.workspace_id, user.user_id)
+        assert member.role is WorkspaceRole.owner
+
+    def test_get_workspace_member_uses_consistent_read(self, storage):
+        """Wire-level pin: membership reads gate auth decisions moments after
+        the MEMBER write, so the lookup must be strongly consistent — a
+        refactor must not silently drop the flag."""
+        from unittest.mock import patch
+
+        with patch.object(storage.table, "get_item", return_value={}) as get_item:
+            assert storage.get_workspace_member("ws-x", "u-x") is None
+        assert get_item.call_args.kwargs["ConsistentRead"] is True
+
+    def test_get_finds_migration_era_random_id_workspace(self, storage):
+        """Personal workspaces created by the #490 migration have random ids —
+        they must be found via the WorkspaceMemberIndex fallback and never
+        duplicated by ensure_personal_workspace."""
+        user = self._user(user_id="migrated-user")
+        legacy = Workspace(
+            workspace_id="rand-legacy-id",
+            name="pw@example.com's Personal",
+            owner_user_id=user.user_id,
+            is_personal=True,
+        )
+        storage.put_workspace(legacy)
+        storage.add_workspace_member(legacy.workspace_id, user.user_id, WorkspaceRole.owner)
+
+        assert storage.get_personal_workspace(user.user_id).workspace_id == "rand-legacy-id"
+        assert storage.ensure_personal_workspace(user).workspace_id == "rand-legacy-id"
+
+    def test_get_rejects_squatted_deterministic_id(self, storage):
+        """An item squatting on the ``personal-{user_id}`` key that is not a
+        Personal workspace owned by that user must never be returned — that
+        would cross tenancy boundaries when auth flows bind to it."""
+        user = self._user(user_id="squatted-user")
+        storage.put_workspace(
+            Workspace(
+                workspace_id=f"personal-{user.user_id}",
+                name="Not Actually Personal",
+                owner_user_id="attacker",
+                is_personal=False,
+            )
+        )
+        assert storage.get_personal_workspace(user.user_id) is None
+
+        # A legitimate migration-era Personal workspace is still found via the
+        # GSI fallback even with the deterministic key squatted.
+        legit = Workspace(
+            workspace_id="legit-random-id",
+            name="pw@example.com's Personal",
+            owner_user_id=user.user_id,
+            is_personal=True,
+        )
+        storage.put_workspace(legit)
+        storage.add_workspace_member(legit.workspace_id, user.user_id, WorkspaceRole.owner)
+        assert storage.get_personal_workspace(user.user_id).workspace_id == "legit-random-id"
+
+    def test_get_skips_shared_workspaces_in_fallback(self, storage):
+        """Membership in a shared (non-personal) workspace must not satisfy the
+        Personal-workspace lookup."""
+        user = self._user(user_id="shared-only-user")
+        shared = Workspace(workspace_id="ws-shared", name="Team", owner_user_id="someone-else")
+        storage.put_workspace(shared)
+        storage.add_workspace_member(shared.workspace_id, user.user_id, WorkspaceRole.member)
+        assert storage.get_personal_workspace(user.user_id) is None
+
+
+class TestWorkspaceStampedTokens:
+    def test_create_token_pair_stamps_workspace(self, storage):
+        access, refresh = storage.create_token_pair(
+            "client-1", "memories:read", workspace_id="ws-1", workspace_role="admin"
+        )
+        for token in (access, refresh):
+            stored = storage.get_token(token.jti)
+            assert stored.workspace_id == "ws-1"
+            assert stored.workspace_role == "admin"
+
+    def test_create_token_pair_defaults_claim_free(self, storage):
+        access, _ = storage.create_token_pair("client-1", "memories:read")
+        stored = storage.get_token(access.jti)
+        assert stored.workspace_id is None
+        assert stored.workspace_role is None
+
+    def test_create_access_token_stamps_workspace(self, storage):
+        access = storage.create_access_token(
+            "client-1", "memories:read", workspace_id="ws-1", workspace_role="member"
+        )
+        stored = storage.get_token(access.jti)
+        assert stored.workspace_id == "ws-1"
+        assert stored.workspace_role == "member"

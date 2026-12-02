@@ -22,23 +22,42 @@ import importlib.metadata
 import json
 import os
 import time
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken as FastMCPAccessToken
 from fastmcp.server.auth import RemoteAuthProvider, TokenVerifier
 from fastmcp.server.dependencies import get_access_token, get_http_request
+from fastmcp.tools.function_tool import FunctionTool
 from fastmcp.tools.tool import ToolResult
-from mcp.types import ImageContent
+from mcp.types import ImageContent, ToolAnnotations
 from pydantic import AnyHttpUrl
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse as StarletteJSONResponse
 
-from hive.auth.tokens import ISSUER, _origin_verify_secret, validate_bearer_token
+from hive.auth.tokens import (
+    ISSUER,
+    _origin_verify_secret,
+    resolve_workspace_scope,
+    validate_bearer_token,
+)
+from hive.blob_store import MAX_BLOB_SIZE_BYTES
+from hive.blob_transfer import (
+    TransferValidationError,
+    download_filename,
+    parse_sha256_hex,
+    require_allowed_content_type,
+    resolve_expiry,
+    sha256_hex,
+    sha256_hex_to_b64,
+    verify_image_bytes,
+)
+from hive.file_fetch import FetchError, fetch_file
 from hive.hybrid_search import (
     DEFAULT_W_KEYWORD,
     DEFAULT_W_RECENCY,
@@ -50,7 +69,7 @@ from hive.hybrid_search import (
 )
 from hive.logging_config import configure_logging, get_logger, new_request_id, set_request_context
 from hive.metrics import emit_metric
-from hive.models import ActivityEvent, EventType, Memory, MemorySearchResult
+from hive.models import ActivityEvent, BlobUpload, EventType, Memory, MemorySearchResult, Token
 from hive.quota import QuotaExceeded, check_memory_quota, check_storage_quota, get_memory_limit
 from hive.rate_limiter import (
     DEFAULT_RATE_LIMIT_RPD,
@@ -142,6 +161,11 @@ mcp = FastMCP(
 # Auth helper
 # ---------------------------------------------------------------------------
 
+# The validated Token for the current tool call (#491). Set by _auth() so
+# workspace-scope helpers can read the workspace claims without threading the
+# Token through every handler signature. ContextVar is async-task-safe.
+_current_token: ContextVar[Token | None] = ContextVar("hive_current_token", default=None)
+
 
 async def _auth(ctx: Context | None, required_scope: str | None = None) -> tuple[HiveStorage, str]:
     """Validate Bearer token; return (storage, client_id).
@@ -155,6 +179,10 @@ async def _auth(ctx: Context | None, required_scope: str | None = None) -> tuple
     Emits the ``TokenValidationFailures`` metric on auth rejection so the
     CloudWatch AuthFailures alarm has something to fire on.
     """
+    # Clear the per-call token BEFORE validating so a failed validation can
+    # never leave a previous call's Token visible to workspace-scope helpers
+    # within the same async task (#491).
+    _current_token.set(None)
     storage = HiveStorage()
     auth_header: str | None = None
     request_id = new_request_id()
@@ -203,6 +231,7 @@ async def _auth(ctx: Context | None, required_scope: str | None = None) -> tuple
         raise ToolError(f"Rate limit exceeded. Retry after {exc.retry_after}s.") from exc
 
     set_request_context(request_id, token.client_id)
+    _current_token.set(token)
     return storage, token.client_id
 
 
@@ -225,6 +254,53 @@ def _require_owner_user_id(storage: HiveStorage, client_id: str) -> str:
             "Client is not associated with a user account; per-user memory scoping is required."
         )
     return client.owner_user_id
+
+
+def _caller_workspace_scope(storage: HiveStorage) -> tuple[str | None, str | None]:
+    """Resolve the (workspace_id, workspace_role) of the current tool call (#491).
+
+    Claim-first via the Token stashed by ``_auth()``; legacy tokens without
+    the claim fall back to the issuing client's binding and, ultimately, the
+    owner's Personal workspace.  ``(None, None)`` means the caller has no
+    resolvable workspace — enforcement fails closed on any workspace-stamped
+    memory in that case.
+    """
+    token = _current_token.get()
+    if token is None:
+        return None, None
+    return resolve_workspace_scope(storage, token)
+
+
+def _check_workspace_access(storage: HiveStorage, memory: Memory, error: str) -> None:
+    """Enforce the caller's workspace claim against a memory's workspace (#491).
+
+    Memories without a ``workspace_id`` (pre-migration rows) pass through
+    unchecked — keyed tools carry no other per-memory ownership check, so
+    such rows remain reachable by key exactly as before this guard, until
+    the idempotent post-deploy migration stamps them.  Workspace-stamped
+    memories are only accessible when the caller's resolved workspace
+    matches; anything else raises ``error`` (phrased by the call site to
+    match its not-found/denied semantics so cross-workspace probing learns
+    nothing new).
+    """
+    if memory.workspace_id is None:
+        return
+    workspace_id, _ = _caller_workspace_scope(storage)
+    if workspace_id != memory.workspace_id:
+        raise ToolError(error)
+
+
+def _workspace_visible(memory: Memory, workspace_id: str | None) -> bool:
+    """Query-path workspace visibility predicate (#493).
+
+    Mirrors ``_check_workspace_access`` for aggregate reads (list / search /
+    summarise / pack): memories without a ``workspace_id`` (pre-migration
+    rows) stay visible until the idempotent post-deploy migration stamps
+    them; stamped memories are visible only within the caller's resolved
+    workspace. A ``None`` caller workspace (unresolvable scope) fails closed
+    to unstamped memories only.
+    """
+    return memory.workspace_id is None or memory.workspace_id == workspace_id
 
 
 def _log(storage: HiveStorage, event: ActivityEvent) -> None:
@@ -470,6 +546,11 @@ async def remember(
     existing = storage.get_memory_by_key(key)
 
     if existing:
+        # Workspace boundary (#491): keys are globally unique, so an existing
+        # memory in another workspace must not be overwritten. Checked before
+        # the optimistic-lock path so a conflict message can never leak a
+        # foreign memory's value.
+        _check_workspace_access(storage, existing, f"Key '{key}' is already in use.")
         # Optimistic lock: reject early if the caller's version is already stale.
         if version is not None and existing.version != version:
             await emit_metric("ToolErrors", operation="remember")
@@ -532,12 +613,14 @@ async def remember(
             check_storage_quota(owner_user_id, actual, storage)
         except QuotaExceeded as exc:
             raise ToolError(exc.detail) from exc
+        workspace_id, _ = _caller_workspace_scope(storage)
         memory = Memory(
             key=key,
             value=value,
             tags=tags,
             owner_client_id=client_id,
             owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
             expires_at=expires_at,
         )
         try:
@@ -609,9 +692,11 @@ async def remember_if_absent(
     Returns "Stored memory '{key}'." on write, or
     "Memory '{key}' already exists — not overwritten." on skip.
 
-    Uses a read-then-write check. Two concurrent callers with the same key
-    can still race in the narrow window between the read and the write;
-    strict DynamoDB-level atomicity is tracked in #391.
+    Existence is enforced in two layers: a fast read via the key index,
+    then a DynamoDB conditional write (``attribute_not_exists``) on a
+    per-key claim item. The conditional write is atomic server-side, so
+    two concurrent callers with the same key can never both create the
+    memory — the loser gets the "already exists" response (#592).
     """
     t0 = time.monotonic()
     storage, client_id = await _auth(ctx, required_scope="memories:write")
@@ -629,8 +714,56 @@ async def remember_if_absent(
         else None
     )
 
+    memory: Memory | None = None
     existing = storage.get_memory_by_key(key)
-    if existing:
+    if existing is not None:
+        # Workspace boundary (#491): mirror remember/remember_blob — a key
+        # held by another workspace reads as in-use, not as a success no-op
+        # that would mislead the caller into believing their workspace holds
+        # this key.
+        _check_workspace_access(storage, existing, f"Key '{key}' is already in use.")
+    else:
+        client = storage.get_client(client_id)
+        if client is None:
+            raise ToolError("Unable to load client record for authenticated caller.")
+        owner_user_id = client.owner_user_id
+        try:
+            check_memory_quota(owner_user_id, storage)
+            check_storage_quota(owner_user_id, actual, storage)
+        except QuotaExceeded as exc:
+            raise ToolError(exc.detail) from exc
+
+        workspace_id, _ = _caller_workspace_scope(storage)
+        candidate = Memory(
+            key=key,
+            value=value,
+            tags=tags,
+            owner_client_id=client_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            expires_at=expires_at,
+        )
+        try:
+            if storage.put_memory_if_absent(candidate):
+                memory = candidate
+        except ValueError as exc:
+            await emit_metric("ToolErrors", operation="remember_if_absent")
+            raise ToolError(str(exc)) from exc
+        if memory is None:
+            # Lost the conditional key-claim write to a concurrent creator
+            # (#592). Apply the workspace guard to whatever the winner wrote
+            # before echoing "already exists" (#491) — the winner's memory
+            # can lag behind the eventually-consistent KeyIndex, in which
+            # case nothing is readable (and nothing leaks) and the plain
+            # race-loser response stands.
+            raced = storage.get_memory_by_key(key)
+            if raced is not None:
+                _check_workspace_access(storage, raced, f"Key '{key}' is already in use.")
+
+    if memory is None:
+        # Either the read-check found the key (in the caller's workspace), or
+        # a concurrent caller won the conditional write in the window after
+        # it — same outcome.
         duration_ms = int((time.monotonic() - t0) * 1000)
         logger.info(
             "Memory '%s' already exists — not overwritten",
@@ -644,29 +777,6 @@ async def remember_if_absent(
         await emit_metric("ToolInvocations", operation="remember_if_absent")
         return _tool_result(f"Memory '{key}' already exists — not overwritten.", storage, client_id)
 
-    client = storage.get_client(client_id)
-    if client is None:
-        raise ToolError("Unable to load client record for authenticated caller.")
-    owner_user_id = client.owner_user_id
-    try:
-        check_memory_quota(owner_user_id, storage)
-        check_storage_quota(owner_user_id, actual, storage)
-    except QuotaExceeded as exc:
-        raise ToolError(exc.detail) from exc
-
-    memory = Memory(
-        key=key,
-        value=value,
-        tags=tags,
-        owner_client_id=client_id,
-        owner_user_id=owner_user_id,
-        expires_at=expires_at,
-    )
-    try:
-        storage.put_memory(memory)
-    except ValueError as exc:
-        await emit_metric("ToolErrors", operation="remember_if_absent")
-        raise ToolError(str(exc)) from exc
     try:
         _vector_store().upsert_memory(
             memory.model_copy(update={"value": value})
@@ -704,7 +814,165 @@ async def remember_if_absent(
     return _tool_result(f"Stored memory '{key}'.", storage, client_id)
 
 
-_BLOB_MAX_BYTES = 10 * 1024 * 1024  # 10 MB hard cap, matches Lambda payload ceiling
+_BLOB_MAX_BYTES = MAX_BLOB_SIZE_BYTES  # 10 MB hard cap, matches Lambda payload ceiling
+
+
+async def _write_blob_memory(
+    storage: HiveStorage,
+    client_id: str,
+    *,
+    key: str,
+    raw: bytes,
+    content_type: str,
+    tags: list[str],
+    sha256: str,
+    operation: str,
+    expires_at: datetime | None = None,
+    update_expiry: bool = True,
+) -> tuple[str, Memory]:
+    """Create or replace the binary memory at ``key`` with ``raw``.
+
+    Shared by ``remember_blob``, ``blob_commit`` and ``share_file``: the
+    workspace boundary, quota checks, S3 write and META write are the same
+    whichever way the bytes arrived. Returns ``("Stored" | "Updated",
+    memory)``. ``update_expiry=False`` keeps an existing memory's expiry
+    (``remember_blob`` has no TTL parameter and never touched it).
+    """
+    if update_expiry and expires_at is not None and expires_at <= datetime.now(timezone.utc):
+        # A short TTL can elapse before the bytes land (between reserving and
+        # committing, or during a share_file fetch). Writing would store an
+        # already-expired memory — or hide the file it replaces — so refuse.
+        await emit_metric("ToolErrors", operation=operation)
+        raise ToolError(
+            "The requested expiry passed before the file was stored; use a longer "
+            "ttl_seconds or pin=true."
+        )
+    value_type: str = "image" if content_type.startswith("image/") else "blob"
+    existing = storage.get_memory_by_key(key)
+    if existing:
+        # Workspace boundary (#491): never overwrite a foreign workspace's blob.
+        _check_workspace_access(storage, existing, f"Key '{key}' is already in use.")
+        delta = len(raw) - (existing.size_bytes or 0)
+        if delta > 0:
+            try:
+                check_storage_quota(existing.owner_user_id, delta, storage)
+            except QuotaExceeded as exc:
+                raise ToolError(exc.detail) from exc
+        owner = existing.owner_user_id or existing.owner_client_id
+        existing.s3_uri = storage.blob_store.put(
+            owner=owner,
+            memory_id=existing.memory_id,
+            body=raw,
+            content_type=content_type,
+        )
+        existing.value = ""
+        existing.value_type = value_type  # type: ignore[assignment]
+        existing.content_type = content_type
+        existing.size_bytes = len(raw)
+        existing.sha256 = sha256
+        existing.tags = tags
+        existing.updated_at = datetime.now(timezone.utc)
+        if update_expiry:
+            existing.expires_at = expires_at
+        memory = existing
+        action = "Updated"
+    else:
+        client = storage.get_client(client_id)
+        if client is None:
+            raise ToolError("Unable to load client record for authenticated caller.")
+        owner_user_id = client.owner_user_id
+        try:
+            check_memory_quota(owner_user_id, storage)
+            check_storage_quota(owner_user_id, len(raw), storage)
+        except QuotaExceeded as exc:
+            raise ToolError(exc.detail) from exc
+        workspace_id, _ = _caller_workspace_scope(storage)
+        memory = Memory(
+            key=key,
+            value="",
+            tags=tags,
+            owner_client_id=client_id,
+            owner_user_id=owner_user_id,
+            workspace_id=workspace_id,
+            value_type=value_type,  # type: ignore[arg-type]
+            content_type=content_type,
+            size_bytes=len(raw),
+            sha256=sha256,
+            expires_at=expires_at,
+        )
+        memory.s3_uri = storage.blob_store.put(
+            owner=owner_user_id or client_id,
+            memory_id=memory.memory_id,
+            body=raw,
+            content_type=content_type,
+        )
+        action = "Stored"
+    try:
+        storage.put_memory(memory)
+    except ValueError as exc:
+        await emit_metric("ToolErrors", operation=operation)
+        raise ToolError(str(exc)) from exc
+    return action, memory
+
+
+async def _finish_blob_write(
+    storage: HiveStorage,
+    client_id: str,
+    *,
+    operation: str,
+    action: str,
+    memory: Memory,
+    t0: float,
+    extra_log: dict[str, Any] | None = None,
+) -> None:
+    """Activity/audit log, structured log line and metrics for a blob write."""
+    metadata: dict[str, Any] = {
+        "key": memory.key,
+        "tags": memory.tags,
+        "content_type": memory.content_type,
+    }
+    if extra_log:
+        metadata.update(extra_log)
+    _log(
+        storage,
+        ActivityEvent(
+            event_type=(
+                EventType.memory_created if action == "Stored" else EventType.memory_updated
+            ),
+            client_id=client_id,
+            metadata=metadata,
+        ),
+    )
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    logger.info(
+        "%s blob memory '%s'",
+        action,
+        memory.key,
+        extra={"tool": operation, "duration_ms": duration_ms, "status": "success"},
+    )
+    await emit_metric("ToolInvocations", operation=operation)
+    await emit_metric(
+        "StorageLatencyMs",
+        value=float(duration_ms),
+        unit="Milliseconds",
+        operation=operation,
+    )
+
+
+def _file_result(memory: Memory, action: str, **extra: Any) -> dict[str, Any]:
+    """Structured result shared by blob_commit and share_file."""
+    result: dict[str, Any] = {
+        "key": memory.key,
+        "status": action.lower(),
+        "content_type": memory.content_type,
+        "size": memory.size_bytes,
+        "sha256": memory.sha256,
+        "tags": memory.tags,
+        "expires_at": memory.expires_at.isoformat() if memory.expires_at else None,
+        "version": memory.version,
+    }
+    result.update(extra)
+    return result
 
 
 @mcp.tool(
@@ -730,7 +998,8 @@ async def remember_blob(
     ``value_type="image"``; all others use ``value_type="blob"``. The encoded
     payload may not exceed 10 MB (in practice the deployed request path caps a
     single call lower — see the docs — so several-MB blobs are the realistic
-    ceiling).
+    ceiling). To move a file without sending its bytes through the model, use
+    ``blob_upload_url`` + ``blob_commit`` instead.
 
     For ``image/*`` content, store a real, renderable image: clients render a
     recalled image through an image API that rejects images below roughly a few
@@ -763,102 +1032,561 @@ async def remember_blob(
         await emit_metric("ToolErrors", operation="remember_blob")
         raise ToolError(f"Binary payload exceeds the 10 MB limit ({len(raw)} bytes provided).")
 
-    value_type: str = "image" if content_type.startswith("image/") else "blob"
-    tags = tags or []
+    action, memory = await _write_blob_memory(
+        storage,
+        client_id,
+        key=key,
+        raw=raw,
+        content_type=content_type,
+        tags=tags or [],
+        sha256=sha256_hex(raw),
+        operation="remember_blob",
+        update_expiry=False,
+    )
+    await _finish_blob_write(
+        storage, client_id, operation="remember_blob", action=action, memory=memory, t0=t0
+    )
+    return _tool_result(f"{action} blob memory '{key}'.", storage, client_id)
+
+
+# ---------------------------------------------------------------------------
+# Direct blob transfer (#718 / #719 / #720) — bytes never pass through the model
+# ---------------------------------------------------------------------------
+
+# How long a presigned upload URL accepts the PUT.
+_UPLOAD_URL_TTL_SECONDS = 15 * 60
+# How long after the upload window closes blob_commit still accepts it.
+_COMMIT_GRACE_SECONDS = 60 * 60
+_DOWNLOAD_URL_DEFAULT_SECONDS = 5 * 60
+_DOWNLOAD_URL_MIN_SECONDS = 60
+_DOWNLOAD_URL_MAX_SECONDS = 60 * 60
+
+
+def _upload_scope(storage: HiveStorage, client_id: str) -> tuple[str, str | None, str | None]:
+    """``(scope, owner_user_id, workspace_id)`` for a reservation.
+
+    The scope is the caller's workspace when one resolves, else its user
+    account, else the bare client — the same boundary that decides who may
+    overwrite the key once it is a memory.
+    """
+    client = storage.get_client(client_id)
+    if client is None:
+        raise ToolError("Unable to load client record for authenticated caller.")
+    workspace_id, _ = _caller_workspace_scope(storage)
+    if workspace_id:
+        scope = f"workspace:{workspace_id}"
+    elif client.owner_user_id:
+        scope = f"user:{client.owner_user_id}"
+    else:
+        scope = f"client:{client_id}"
+    return scope, client.owner_user_id, workspace_id
+
+
+@mcp.tool(
+    title="Blob upload URL",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def blob_upload_url(
+    key: Annotated[str, "Key the file will be stored under once committed"],
+    content_type: Annotated[
+        str, "MIME type: image/png, image/jpeg, image/gif, image/webp or image/svg+xml"
+    ],
+    size: Annotated[int, "Exact file size in bytes (at most 10 MB)"],
+    sha256: Annotated[str, "Hex SHA-256 of the file, e.g. from `shasum -a 256 <file>`"],
+    tags: Annotated[list[str] | None, "Optional tags for the committed memory"] = None,
+    ttl_seconds: Annotated[
+        int | None,
+        "Seconds until the committed memory expires. Default 30 days. Not with pin.",
+    ] = None,
+    pin: Annotated[bool, "Keep the file until it is forgotten (no expiry)"] = False,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Get a short-lived URL to upload a file straight from disk into Hive.
+
+    The file's bytes never pass through the model. Three steps:
+
+    1. Call this tool with the file's exact ``size`` in bytes and hex
+       ``sha256``. It reserves ``key`` and returns a presigned ``url``
+       (valid 15 minutes) plus the exact ``headers`` the PUT must send.
+    2. Upload the file — the result's ``curl`` field is a ready command
+       (substitute the file path): ``curl --upload-file <path> -H …``.
+       S3 rejects a body whose size, type or SHA-256 differs from what
+       you declared.
+    3. Call ``blob_commit(key)``. Hive re-checks size, SHA-256 and the
+       real file type (magic bytes) before the memory becomes visible.
+
+    Only images are accepted (PNG, JPEG, GIF, WebP, SVG), up to 10 MB.
+    Committed files expire after 30 days unless ``ttl_seconds`` or
+    ``pin=true`` says otherwise. Uncommitted uploads are discarded.
+    """
+    storage, client_id = await _auth(ctx, required_scope="memories:write")
+    blob_store = storage.blob_store
+
+    try:
+        if not key.strip():
+            raise TransferValidationError("key must not be empty.")
+        normalised_type = require_allowed_content_type(content_type)
+        if size <= 0 or size > _BLOB_MAX_BYTES:
+            raise TransferValidationError(
+                f"size must be between 1 and {_BLOB_MAX_BYTES} bytes ({size} given)."
+            )
+        digest = parse_sha256_hex(sha256)
+        memory_expires_at = resolve_expiry(ttl_seconds, pin)
+    except TransferValidationError as exc:
+        await emit_metric("ToolErrors", operation="blob_upload_url")
+        raise ToolError(str(exc)) from exc
 
     existing = storage.get_memory_by_key(key)
-    if existing:
-        old_blob_size = existing.size_bytes or 0
-        delta = len(raw) - old_blob_size
-        if delta > 0:
-            try:
-                check_storage_quota(existing.owner_user_id, delta, storage)
-            except QuotaExceeded as exc:
-                raise ToolError(exc.detail) from exc
-        owner = existing.owner_user_id or existing.owner_client_id
-        s3_uri = storage.blob_store.put(
-            owner=owner,
-            memory_id=existing.memory_id,
-            body=raw,
-            content_type=content_type,
-        )
-        existing.value = ""
-        existing.value_type = value_type  # type: ignore[assignment]
-        existing.content_type = content_type
-        existing.s3_uri = s3_uri
-        existing.size_bytes = len(raw)
-        existing.tags = tags
-        existing.updated_at = datetime.now(timezone.utc)
-        try:
-            storage.put_memory(existing)
-        except ValueError as exc:
-            await emit_metric("ToolErrors", operation="remember_blob")
-            raise ToolError(str(exc)) from exc
-        event_type = EventType.memory_updated
-        action = "Updated"
-    else:
-        client = storage.get_client(client_id)
-        if client is None:
-            raise ToolError("Unable to load client record for authenticated caller.")
-        owner_user_id = client.owner_user_id
-        try:
+    if existing is not None:
+        _check_workspace_access(storage, existing, f"Key '{key}' is already in use.")
+    scope, owner_user_id, workspace_id = _upload_scope(storage, client_id)
+    try:
+        if existing is None:
             check_memory_quota(owner_user_id, storage)
-            check_storage_quota(owner_user_id, len(raw), storage)
-        except QuotaExceeded as exc:
-            raise ToolError(exc.detail) from exc
-        memory = Memory(
-            key=key,
-            value="",
-            tags=tags,
-            owner_client_id=client_id,
-            owner_user_id=owner_user_id,
-            value_type=value_type,  # type: ignore[arg-type]
-            content_type=content_type,
-            size_bytes=len(raw),
-        )
-        owner = owner_user_id or client_id
-        s3_uri = storage.blob_store.put(
-            owner=owner,
-            memory_id=memory.memory_id,
-            body=raw,
-            content_type=content_type,
-        )
-        memory.s3_uri = s3_uri
-        try:
-            storage.put_memory(memory)
-        except ValueError as exc:
-            await emit_metric("ToolErrors", operation="remember_blob")
-            raise ToolError(str(exc)) from exc
-        event_type = EventType.memory_created
-        action = "Stored"
+            check_storage_quota(owner_user_id, size, storage)
+        elif size > (existing.size_bytes or 0):
+            check_storage_quota(existing.owner_user_id, size - (existing.size_bytes or 0), storage)
+    except QuotaExceeded as exc:
+        raise ToolError(exc.detail) from exc
 
+    now = datetime.now(timezone.utc)
+    upload_expires_at = now + timedelta(seconds=_UPLOAD_URL_TTL_SECONDS)
+    upload = BlobUpload(
+        key=key,
+        scope=scope,
+        owner_client_id=client_id,
+        owner_user_id=owner_user_id,
+        workspace_id=workspace_id,
+        content_type=normalised_type,
+        size_bytes=size,
+        sha256=digest,
+        tags=tags or [],
+        memory_expires_at=memory_expires_at,
+        object_key="",
+        upload_expires_at=upload_expires_at,
+        commit_deadline=upload_expires_at + timedelta(seconds=_COMMIT_GRACE_SECONDS),
+    )
+    upload.object_key = blob_store.pending_key(owner_user_id or client_id, upload.upload_id)
+    if not storage.put_blob_upload(upload):
+        await emit_metric("ToolErrors", operation="blob_upload_url")
+        raise ToolError(f"Key '{key}' is already in use.")
+
+    checksum_b64 = sha256_hex_to_b64(digest)
+    url = blob_store.presign_put(
+        upload.object_key,
+        content_type=normalised_type,
+        size=size,
+        sha256_b64=checksum_b64,
+        expires_in=_UPLOAD_URL_TTL_SECONDS,
+    )
+    headers = {"Content-Type": normalised_type, "x-amz-checksum-sha256": checksum_b64}
+    logger.info(
+        "Issued blob upload URL for '%s'",
+        key,
+        extra={"tool": "blob_upload_url", "status": "success", "size_bytes": size},
+    )
+    await emit_metric("ToolInvocations", operation="blob_upload_url")
+    result = {
+        "key": key,
+        "upload_id": upload.upload_id,
+        "method": "PUT",
+        "url": url,
+        "host": blob_store.presign_host,
+        "headers": headers,
+        "expires_at": upload_expires_at.isoformat(),
+        "content_type": normalised_type,
+        "size": size,
+        "sha256": digest,
+        "memory_expires_at": memory_expires_at.isoformat() if memory_expires_at else None,
+        "curl": (
+            "curl --fail-with-body -sS --upload-file <path> "
+            f"-H 'Content-Type: {normalised_type}' "
+            f"-H 'x-amz-checksum-sha256: {checksum_b64}' '{url}'"
+        ),
+        "next_step": (
+            f"PUT the file (exactly {size} bytes) with both headers, then call "
+            f"blob_commit(key={key!r}) to verify it and make the memory visible."
+        ),
+    }
+    return _tool_result(result, storage, client_id)
+
+
+@mcp.tool(
+    title="Blob commit",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def blob_commit(
+    key: Annotated[str, "Key passed to blob_upload_url"],
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Verify an uploaded file and make it a memory (step 3 of blob_upload_url).
+
+    Checks the uploaded bytes against what ``blob_upload_url`` declared —
+    exact size, SHA-256, and the real image type from its magic bytes —
+    then stores them as a binary memory (replacing any existing file at
+    ``key``). A file that fails a check is discarded; request a new upload
+    URL to try again. Returns the stored ``key``, ``content_type``,
+    ``size``, ``sha256`` and ``expires_at``.
+    """
+    t0 = time.monotonic()
+    storage, client_id = await _auth(ctx, required_scope="memories:write")
+    blob_store = storage.blob_store
+
+    upload = storage.get_blob_upload(key)
+    if upload is not None:
+        scope, _, _ = _upload_scope(storage, client_id)
+        if scope != upload.scope:
+            upload = None
+    if upload is None:
+        await emit_metric("ToolErrors", operation="blob_commit")
+        raise ToolError(
+            f"No pending upload for key '{key}'. Call blob_upload_url first; "
+            "an upload must be committed within 75 minutes of requesting it."
+        )
+
+    pending: BlobUpload = upload
+    # Claim the reservation before publishing: exactly one commit may publish
+    # it, and a replacement upload can't be overtaken by an older commit.
+    if not storage.claim_blob_upload(key, pending.upload_id):
+        await emit_metric("ToolErrors", operation="blob_commit")
+        raise ToolError(
+            f"A commit for key '{key}' is already in progress, or its upload was "
+            "replaced. Retry blob_commit shortly."
+        )
+
+    def _discard() -> None:
+        try:
+            blob_store.delete_object(pending.object_key)
+        except Exception:
+            logger.warning("pending_blob_delete_failed key='%s'", key, exc_info=True)
+        storage.delete_blob_upload(key, pending.upload_id)
+
+    try:
+        raw = blob_store.read_object(pending.object_key, max_bytes=_BLOB_MAX_BYTES)
+    except ValueError as exc:
+        _discard()
+        await emit_metric("ToolErrors", operation="blob_commit")
+        raise ToolError(f"Upload rejected: {exc}. Request a new upload URL.") from exc
+    if raw is None:
+        storage.release_blob_upload_claim(key, pending.upload_id)
+        await emit_metric("ToolErrors", operation="blob_commit")
+        raise ToolError(
+            f"Nothing has been uploaded for key '{key}' yet. PUT the file to the "
+            "upload URL (it must answer 200), then call blob_commit again."
+        )
+    try:
+        content_type, digest = verify_image_bytes(
+            raw,
+            max_bytes=_BLOB_MAX_BYTES,
+            expected_size=pending.size_bytes,
+            expected_sha256=pending.sha256,
+            declared_type=pending.content_type,
+        )
+    except TransferValidationError as exc:
+        _discard()
+        await emit_metric("ToolErrors", operation="blob_commit")
+        raise ToolError(f"Upload rejected: {exc} Request a new upload URL.") from exc
+
+    try:
+        action, memory = await _write_blob_memory(
+            storage,
+            client_id,
+            key=key,
+            raw=raw,
+            content_type=content_type,
+            tags=pending.tags,
+            sha256=digest,
+            operation="blob_commit",
+            expires_at=pending.memory_expires_at,
+        )
+    except Exception:
+        # e.g. quota exceeded or key taken meanwhile — keep the upload and
+        # let the caller retry once the cause is resolved.
+        storage.release_blob_upload_claim(key, pending.upload_id)
+        raise
+    _discard()
+    await _finish_blob_write(
+        storage,
+        client_id,
+        operation="blob_commit",
+        action=action,
+        memory=memory,
+        t0=t0,
+        extra_log={"via": "blob_upload_url", "size_bytes": memory.size_bytes},
+    )
+    return _tool_result(_file_result(memory, action), storage, client_id, memory=memory)
+
+
+@mcp.tool(
+    title="Blob download URL",
+    annotations={"readOnlyHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+async def blob_download_url(
+    key: Annotated[str, "Key of the image/blob memory to download"],
+    expires_in: Annotated[
+        int, "Seconds the link stays valid: 60 to 3600 (default 300)"
+    ] = _DOWNLOAD_URL_DEFAULT_SECONDS,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Get a short-lived download link for a file memory, to save it to disk.
+
+    ``recall`` shows an image to the model; this returns a presigned HTTPS
+    ``url`` (plain GET, no headers, no redirects) on the host in ``host``
+    so a client with a shell can save the bytes and verify them:
+    ``curl --fail -o <file> '<url>'`` then compare ``shasum -a 256 <file>``
+    with ``sha256``. The result also carries ``content_type``, ``size`` and
+    ``expires_at``. The link is never stored in Hive.
+    """
+    storage, client_id = await _auth(ctx, required_scope=_MEMORIES_READ_SCOPE)
+
+    if not _DOWNLOAD_URL_MIN_SECONDS <= expires_in <= _DOWNLOAD_URL_MAX_SECONDS:
+        await emit_metric("ToolErrors", operation="blob_download_url")
+        raise ToolError(
+            f"expires_in must be between {_DOWNLOAD_URL_MIN_SECONDS} and "
+            f"{_DOWNLOAD_URL_MAX_SECONDS} seconds ({expires_in} given)."
+        )
+    memory = storage.get_memory_by_key(key)
+    if memory is not None:
+        _check_workspace_access(storage, memory, f"No memory found for key '{key}'.")
+    if memory is None:
+        await emit_metric("ToolErrors", operation="blob_download_url")
+        raise ToolError(f"No memory found for key '{key}'.")
+    if memory.redacted_at is not None:
+        await emit_metric("ToolErrors", operation="blob_download_url")
+        raise ToolError(f"Memory '{key}' was redacted; there is nothing to download.")
+    if memory.value_type not in ("image", "blob") or memory.s3_uri is None:
+        await emit_metric("ToolErrors", operation="blob_download_url")
+        raise ToolError(
+            f"Memory '{key}' is not a file (value_type={memory.value_type}); use recall."
+        )
+
+    sha = memory.sha256
+    if sha is None:
+        # Stored before v0.29 recorded checksums — compute it from the bytes.
+        try:
+            sha = sha256_hex(storage.fetch_blob_bytes(memory))
+        except Exception as exc:
+            logger.warning("blob_fetch_failed for download key='%s'", key, exc_info=True)
+            await emit_metric("ToolErrors", operation="blob_download_url")
+            raise ToolError(f"The file for key '{key}' is unavailable.") from exc
+
+    content_type = memory.content_type or "application/octet-stream"
+    filename = download_filename(key, content_type)
+    blob_store = storage.blob_store
+    url = blob_store.presign_get(
+        memory.owner_user_id or memory.owner_client_id,
+        memory.memory_id,
+        content_type=content_type,
+        filename=filename,
+        expires_in=expires_in,
+    )
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
     _log(
         storage,
         ActivityEvent(
-            event_type=event_type,
+            event_type=EventType.memory_recalled,
             client_id=client_id,
-            metadata={"key": key, "tags": tags, "content_type": content_type},
+            metadata={"key": key, "via": "blob_download_url", "expires_in": expires_in},
         ),
     )
-    duration_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
-        "%s blob memory '%s'",
-        action,
+        "Issued blob download URL for '%s'",
         key,
-        extra={
-            "tool": "remember_blob",
-            "duration_ms": duration_ms,
-            "status": "success",
-        },
+        extra={"tool": "blob_download_url", "status": "success", "expires_in": expires_in},
     )
-    await emit_metric("ToolInvocations", operation="remember_blob")
-    await emit_metric(
-        "StorageLatencyMs",
-        value=float(duration_ms),
-        unit="Milliseconds",
-        operation="remember_blob",
+    await emit_metric("ToolInvocations", operation="blob_download_url")
+    result = {
+        "key": key,
+        "method": "GET",
+        "url": url,
+        "host": blob_store.presign_host,
+        "expires_at": expires_at.isoformat(),
+        "expires_in": expires_in,
+        "content_type": content_type,
+        "size": memory.size_bytes,
+        "sha256": sha,
+        "filename": filename,
+        "curl": f"curl --fail -sS -o {filename} '{url}'",
+        "verify": f"shasum -a 256 {filename}  # expect {sha}",
+    }
+    return _tool_result(result, storage, client_id, memory=memory)
+
+
+# ChatGPT (Apps SDK) file input: the tool descriptor lists ``file`` in
+# ``_meta["openai/fileParams"]`` and its schema must be exactly this object
+# shape — download_url + file_id required, mime_type + file_name optional
+# (https://developers.openai.com/apps-sdk/reference, "Define file inputs").
+_OPENAI_FILE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "download_url": {"type": "string"},
+        "file_id": {"type": "string"},
+        "mime_type": {"type": "string"},
+        "file_name": {"type": "string"},
+    },
+    "required": ["download_url", "file_id"],
+    "additionalProperties": False,
+}
+
+
+def _describe_file_arg(file: dict[str, Any] | str) -> dict[str, Any]:
+    """Loggable shape of a share_file ``file`` argument — never the URL itself.
+
+    The download URL carries a bearer-style signature, so only its host is
+    logged. This is the "what does ChatGPT actually send" record (#720).
+    """
+    if isinstance(file, str):
+        return {
+            "shape": "string",
+            "looks_like_url": file.startswith("https://"),
+            "length": len(file),
+            "host": urlsplit(file).hostname if file.startswith("https://") else None,
+        }
+    url = file.get("download_url")
+    return {
+        "shape": "object",
+        "keys": sorted(str(k) for k in file),
+        "host": urlsplit(url).hostname if isinstance(url, str) else None,
+        "mime_type": file.get("mime_type"),
+        "file_name": file.get("file_name"),
+        "file_id": file.get("file_id"),
+    }
+
+
+async def share_file(
+    key: Annotated[str, "Key to store the file under"],
+    file: Annotated[
+        dict[str, Any] | str,
+        "The file to share (ChatGPT fills this with the file object)",
+    ],
+    tags: Annotated[list[str] | None, "Optional tags for the memory"] = None,
+    ttl_seconds: Annotated[
+        int | None,
+        "Seconds until the memory expires. Default 30 days. Not with pin.",
+    ] = None,
+    pin: Annotated[bool, "Keep the file until it is forgotten (no expiry)"] = False,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Save a file you have (such as an image you generated) into Hive memory.
+
+    Pass the file itself as ``file``; Hive downloads it from the file host
+    and stores it under ``key`` so other agents can ``recall`` it or get a
+    ``blob_download_url``. Images only (PNG, JPEG, GIF, WebP, SVG), up to
+    10 MB. Files expire after 30 days unless ``ttl_seconds`` or
+    ``pin=true`` says otherwise. Re-using a key replaces that file.
+    """
+    t0 = time.monotonic()
+    storage, client_id = await _auth(ctx, required_scope="memories:write")
+
+    shape = _describe_file_arg(file)
+    logger.info("share_file_input", extra={"tool": "share_file", "file_arg": shape})
+
+    download_url: str | None
+    file_id: str | None = None
+    if isinstance(file, str):
+        download_url = file if file.startswith("https://") else None
+    else:
+        raw_url = file.get("download_url")
+        download_url = raw_url if isinstance(raw_url, str) else None
+        raw_id = file.get("file_id")
+        file_id = raw_id if isinstance(raw_id, str) else None
+    if download_url is None:
+        await emit_metric("ToolErrors", operation="share_file")
+        raise ToolError(
+            "share_file needs the file object ({download_url, file_id}) that the "
+            "client attaches for file inputs; a bare file id or name can't be fetched."
+        )
+    try:
+        expires_at = resolve_expiry(ttl_seconds, pin)
+    except TransferValidationError as exc:
+        await emit_metric("ToolErrors", operation="share_file")
+        raise ToolError(str(exc)) from exc
+
+    existing = storage.get_memory_by_key(key)
+    if existing is not None:
+        _check_workspace_access(storage, existing, f"Key '{key}' is already in use.")
+
+    try:
+        fetched = await fetch_file(download_url, max_bytes=_BLOB_MAX_BYTES)
+    except FetchError as exc:
+        logger.warning(
+            "share_file fetch refused/failed: %s",
+            exc,
+            extra={"tool": "share_file", "status": "fetch_failed", "file_arg": shape},
+        )
+        await emit_metric("ToolErrors", operation="share_file")
+        raise ToolError(f"Could not fetch the file: {exc}") from exc
+    try:
+        content_type, digest = verify_image_bytes(fetched.data, max_bytes=_BLOB_MAX_BYTES)
+    except TransferValidationError as exc:
+        await emit_metric("ToolErrors", operation="share_file")
+        raise ToolError(f"File rejected: {exc}") from exc
+
+    action, memory = await _write_blob_memory(
+        storage,
+        client_id,
+        key=key,
+        raw=fetched.data,
+        content_type=content_type,
+        tags=tags or [],
+        sha256=digest,
+        operation="share_file",
+        expires_at=expires_at,
     )
-    return _tool_result(f"{action} blob memory '{key}'.", storage, client_id)
+    await _finish_blob_write(
+        storage,
+        client_id,
+        operation="share_file",
+        action=action,
+        memory=memory,
+        t0=t0,
+        extra_log={"via": "share_file", "source_host": fetched.host, "file_id": file_id},
+    )
+    return _tool_result(_file_result(memory, action), storage, client_id, memory=memory)
+
+
+def _register_share_file() -> None:
+    """Register ``share_file`` with the Apps SDK file-input descriptor.
+
+    The advertised ``inputSchema`` declares ``file`` as the strict OpenAI
+    file object (what ChatGPT's tool scan requires), while the function
+    itself also accepts a bare string so an unexpected client shape reaches
+    the handler — and gets logged and answered clearly — instead of failing
+    argument validation (#720).
+    """
+    tool = FunctionTool.from_function(
+        share_file,
+        title="Share file",
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+        meta={"openai/fileParams": ["file"]},
+    )
+    schema = dict(tool.parameters)
+    properties = dict(schema.get("properties", {}))
+    file_prop = dict(_OPENAI_FILE_SCHEMA)
+    file_prop["description"] = properties.get("file", {}).get(
+        "description", "The file to share (ChatGPT fills this with the file object)"
+    )
+    properties["file"] = file_prop
+    schema["properties"] = properties
+    mcp.add_tool(tool.model_copy(update={"parameters": schema}))
+
+
+_register_share_file()
 
 
 @mcp.tool(
@@ -873,9 +1601,23 @@ async def recall(
     t0 = time.monotonic()
     storage, client_id = await _auth(ctx, required_scope=_MEMORIES_READ_SCOPE)
 
-    # record_recall atomically bumps recall_count + last_accessed_at and
-    # returns the updated Memory (None if missing/expired).
-    memory = storage.record_recall(key)
+    # Workspace boundary (#491): resolve the memory and enforce the workspace
+    # claim BEFORE record_recall mutates recall stats — a denied cross-
+    # workspace probe must not touch the foreign memory at all, and the error
+    # is indistinguishable from a missing key.
+    memory = storage.get_memory_by_key(key)
+    if memory is not None:
+        _check_workspace_access(storage, memory, f"No memory found for key '{key}'.")
+        # record_recall atomically bumps recall_count + last_accessed_at and
+        # returns the updated Memory (None if it was deleted or expired between
+        # the lookup above and the update).
+        memory = storage.record_recall(key)
+        if memory is not None:
+            # Re-check the re-resolved row: record_recall performs its own
+            # KeyIndex lookup, and the key mapping can change between the two
+            # calls (delete + recreate in another workspace). Never return a
+            # value the first check didn't cover.
+            _check_workspace_access(storage, memory, f"No memory found for key '{key}'.")
     if memory is None:
         logger.warning(
             "Memory not found for key '%s'",
@@ -1002,6 +1744,9 @@ async def forget(
         )
         await emit_metric("ToolErrors", operation="forget")
         raise ToolError(f"No memory found for key '{key}'.")
+    # Workspace boundary (#491): deny cross-workspace deletion, phrased as
+    # not-found so probing learns nothing.
+    _check_workspace_access(storage, existing, f"No memory found for key '{key}'.")
 
     storage.delete_memory(existing.memory_id)
     try:
@@ -1064,7 +1809,16 @@ async def forget_all(
         raise ToolError(
             "Client is not associated with a user account; per-user memory scoping is required."
         )
-    deleted = storage.delete_memories_by_tag(tag, owner_user_id=client.owner_user_id)
+    # Workspace boundary (#493): bulk deletion honours the same compat rules
+    # as the keyed `forget` guard — memories stamped with a foreign workspace
+    # survive, unstamped (pre-migration) rows remain deletable by their owner.
+    workspace_id, _ = _caller_workspace_scope(storage)
+    deleted = storage.delete_memories_by_tag(
+        tag,
+        owner_user_id=client.owner_user_id,
+        workspace_id=workspace_id,
+        workspace_scoped=True,
+    )
     _log(
         storage,
         ActivityEvent(
@@ -1128,6 +1882,10 @@ async def redact_memory(
     if existing is None:
         await emit_metric("ToolErrors", operation="redact_memory")
         raise ToolError(f"No memory found for key '{key}'.")
+    # Workspace boundary (#491): deny cross-workspace redaction, phrased as
+    # not-found so probing learns nothing (checked before the already-redacted
+    # state can leak).
+    _check_workspace_access(storage, existing, f"No memory found for key '{key}'.")
     if existing.is_redacted:
         return _tool_result(f"Memory '{key}' is already redacted.", storage, client_id)
 
@@ -1198,6 +1956,8 @@ async def memory_history(
     memory = storage.get_memory_by_key(key)
     if memory is None:
         raise ToolError(f"No memory found for key '{key}'.")
+    # Workspace boundary (#491): version history is as sensitive as the value.
+    _check_workspace_access(storage, memory, f"No memory found for key '{key}'.")
     versions = storage.list_memory_versions(memory.memory_id)
     duration_ms = int((time.monotonic() - t0) * 1000)
     await emit_metric("ToolInvocations", operation="memory_history")
@@ -1240,6 +2000,8 @@ async def restore_memory(
     memory = storage.get_memory_by_key(key)
     if memory is None:
         raise ToolError(f"No memory found for key '{key}'.")
+    # Workspace boundary (#491): deny cross-workspace restores as not-found.
+    _check_workspace_access(storage, memory, f"No memory found for key '{key}'.")
     version = storage.get_memory_version(memory.memory_id, version_timestamp)
     if version is None:
         raise ToolError(f"Version '{version_timestamp}' not found for memory '{key}'.")
@@ -1294,10 +2056,18 @@ async def list_memories(
             "Client is not associated with a user account; per-user memory scoping is required."
         )
     owner_user_id = client.owner_user_id
+    # Workspace scoping (#493): aggregate reads only surface memories in the
+    # caller's resolved workspace (plus unstamped pre-migration rows).
+    workspace_id, _ = _caller_workspace_scope(storage)
 
     limit = max(1, min(limit, 500))
     memories, next_cursor = storage.list_memories_by_tag(
-        tag, limit=limit, cursor=cursor, owner_user_id=owner_user_id
+        tag,
+        limit=limit,
+        cursor=cursor,
+        owner_user_id=owner_user_id,
+        workspace_id=workspace_id,
+        workspace_scoped=True,
     )
     if not include_redacted:
         memories = [m for m in memories if not m.is_redacted]
@@ -1369,7 +2139,10 @@ async def list_tags(ctx: Context | None = None) -> dict[str, Any]:
         raise ToolError(
             "Client is not associated with a user account; per-user memory scoping is required."
         )
-    tags = storage.list_distinct_tags(client.owner_user_id)
+    # Workspace scoping (#493): only tags carried by memories visible in the
+    # caller's resolved workspace (plus unstamped pre-migration entries).
+    workspace_id, _ = _caller_workspace_scope(storage)
+    tags = storage.list_distinct_tags(client.owner_user_id, workspace_id, workspace_scoped=True)
     duration_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
         "Listed %d distinct tags",
@@ -1420,9 +2193,18 @@ async def summarize_context(
             "Client is not associated with a user account; per-user memory scoping is required."
         )
     owner_user_id = client.owner_user_id
+    # Workspace scoping (#493): a summary must never synthesise from another
+    # workspace's memories.
+    workspace_id, _ = _caller_workspace_scope(storage)
 
     await _report_progress(ctx, 0, 2, f"Retrieving memories for '{topic}'...")
-    memories, _ = storage.list_memories_by_tag(topic, limit=500, owner_user_id=owner_user_id)
+    memories, _ = storage.list_memories_by_tag(
+        topic,
+        limit=500,
+        owner_user_id=owner_user_id,
+        workspace_id=workspace_id,
+        workspace_scoped=True,
+    )
     # Freshest first, so both the sampling prompt and the listed fallback lead
     # with the most recent memories (#658).
     memories.sort(key=lambda m: m.updated_at, reverse=True)
@@ -1547,9 +2329,18 @@ async def search_memories(
     search_top_k = 50 if required_tags else min(max(top_k * 3, 10), 50)
 
     owner_user_id = _require_owner_user_id(storage, client_id)
+    # Workspace scoping (#493): filter foreign-workspace vectors at query
+    # time so they never crowd the candidate pool.
+    workspace_id, _ = _caller_workspace_scope(storage)
     await _report_progress(ctx, 0, 3, f"Running vector search for '{query}'...")
     try:
-        pairs = _vector_store().search(query, owner_user_id, top_k=search_top_k)
+        pairs = _vector_store().search(
+            query,
+            owner_user_id,
+            top_k=search_top_k,
+            workspace_id=workspace_id,
+            workspace_scoped=True,
+        )
     except VectorIndexNotFoundError:
         return _tool_result({"items": [], "count": 0, "query": query}, storage, client_id)
     except Exception:
@@ -1560,6 +2351,11 @@ async def search_memories(
         ctx, 1, 3, f"Vector search returned {len(pairs)} candidates; hydrating..."
     )
     hydrated = storage.hydrate_memory_ids(pairs)
+    # Authoritative workspace check against the DynamoDB rows, applied BEFORE
+    # ranking/limits: pre-#493 vectors carry no workspace metadata, so the
+    # query-time filter alone can't exclude a memory the migration stamped
+    # into a foreign workspace (#493).
+    hydrated = [(m, sem) for m, sem in hydrated if _workspace_visible(m, workspace_id)]
 
     # Score each hydrated memory. sem_map lets us pair each Memory with its
     # original cosine similarity; absent memories (hydrate dropped expired
@@ -1670,6 +2466,9 @@ async def relate_memories(
     memory = storage.get_memory_by_key(key)
     if memory is None:
         raise ToolError(f"No memory found for key '{key}'.")
+    # Workspace boundary (#491): the source memory's value seeds the vector
+    # query — never let a foreign workspace's content drive a search.
+    _check_workspace_access(storage, memory, f"No memory found for key '{key}'.")
 
     query_value = memory.value or ""
     if memory.value_type == "text-large":
@@ -1683,17 +2482,34 @@ async def relate_memories(
             )
 
     owner_user_id = _require_owner_user_id(storage, client_id)
+    # Workspace scoping (#493): filter foreign-workspace vectors at query time.
+    workspace_id, _ = _caller_workspace_scope(storage)
+    # Request a wider pool than top_k (mirroring search_memories) so that
+    # pre-#493 vectors without workspace metadata — which pass the query
+    # filter's `$exists: false` arm but may be dropped by the authoritative
+    # DynamoDB check below — can't dominate a service-side truncation and
+    # starve the result set. The +1 keeps headroom for dropping the source.
+    candidate_pool = min(max(top_k * 3, 10), 50) + 1
     try:
-        # Fetch top_k+1 so that dropping the source still leaves up to top_k.
-        pairs = _vector_store().search(query_value, owner_user_id, top_k=top_k + 1)
+        pairs = _vector_store().search(
+            query_value,
+            owner_user_id,
+            top_k=candidate_pool,
+            workspace_id=workspace_id,
+            workspace_scoped=True,
+        )
     except VectorIndexNotFoundError:
         return _tool_result({"items": [], "count": 0, "key": key}, storage, client_id)
     except Exception:
         logger.warning("Vector search failed (non-fatal)", exc_info=True)
         return _tool_result({"items": [], "count": 0, "key": key}, storage, client_id)
 
-    pairs = [(mid, score) for mid, score in pairs if mid != memory.memory_id][:top_k]
+    pairs = [(mid, score) for mid, score in pairs if mid != memory.memory_id]
     results = storage.hydrate_memory_ids(pairs)
+    # Authoritative workspace check before the top_k truncation, so a
+    # foreign-workspace candidate (pre-#493 vector without workspace
+    # metadata) can neither surface nor crowd out a visible result (#493).
+    results = [(m, score) for m, score in results if _workspace_visible(m, workspace_id)][:top_k]
 
     _log(
         storage,
@@ -1912,8 +2728,16 @@ async def pack_context(
     )
 
     owner_user_id = _require_owner_user_id(storage, client_id)
+    # Workspace scoping (#493): filter foreign-workspace vectors at query time.
+    workspace_id, _ = _caller_workspace_scope(storage)
     try:
-        pairs = _vector_store().search(topic, owner_user_id, top_k=_PACK_CONTEXT_CANDIDATE_POOL)
+        pairs = _vector_store().search(
+            topic,
+            owner_user_id,
+            top_k=_PACK_CONTEXT_CANDIDATE_POOL,
+            workspace_id=workspace_id,
+            workspace_scoped=True,
+        )
     except VectorIndexNotFoundError:
         return _tool_result(_render_empty_within_budget(topic, budget), storage, client_id)
     except Exception:
@@ -1921,6 +2745,9 @@ async def pack_context(
         return _tool_result(_render_empty_within_budget(topic, budget), storage, client_id)
 
     hydrated = storage.hydrate_memory_ids(pairs)
+    # Authoritative workspace check before scoring/packing — a packed context
+    # block must never include another workspace's memories (#493).
+    hydrated = [(m, sem) for m, sem in hydrated if _workspace_visible(m, workspace_id)]
 
     # Score every candidate through the standard blend pipeline so the
     # `relevance+recency` mode matches search_memories exactly.

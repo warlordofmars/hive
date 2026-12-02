@@ -82,6 +82,27 @@ class TestMemory:
             assert item["owner_client_id"] == "c1"
             assert item["owner_user_id"] == "user-1"
 
+    def test_to_dynamo_user_tag_items_stamps_workspace_id(self):
+        # Workspace scoping (#493): list_distinct_tags filters on the USERTAG
+        # item's workspace_id attribute, so it must round-trip through here.
+        m = Memory(
+            key="k",
+            value="v",
+            tags=["t"],
+            owner_client_id="c1",
+            owner_user_id="user-1",
+            workspace_id="ws-1",
+        )
+        (item,) = m.to_dynamo_user_tag_items()
+        assert item["workspace_id"] == "ws-1"
+
+    def test_to_dynamo_user_tag_items_omits_workspace_id_when_unstamped(self):
+        # Pre-migration rows carry no workspace attribute — the absence is
+        # what keeps them visible in every workspace of the owner.
+        m = Memory(key="k", value="v", tags=["t"], owner_client_id="c1", owner_user_id="user-1")
+        (item,) = m.to_dynamo_user_tag_items()
+        assert "workspace_id" not in item
+
     def test_to_dynamo_user_tag_items_no_tags(self):
         m = Memory(key="k", value="v", owner_client_id="c1", owner_user_id="user-1")
         assert m.to_dynamo_user_tag_items() == []
@@ -546,3 +567,36 @@ class TestOAuthClientWorkspaceIdField:
         c = OAuthClient(client_name="Test")
         item = c.to_dynamo()
         assert "workspace_id" not in item
+
+
+class TestTokenWorkspaceFields:
+    """#491 — Token rows round-trip the workspace claims."""
+
+    def _token(self, **kwargs) -> Token:
+        from datetime import datetime, timedelta
+
+        now = datetime.now(timezone.utc)
+        return Token(
+            client_id="c1",
+            scope="memories:read",
+            issued_at=now,
+            expires_at=now + timedelta(hours=1),
+            **kwargs,
+        )
+
+    def test_workspace_fields_round_trip(self):
+        token = self._token(workspace_id="ws-1", workspace_role="member")
+        item = token.to_dynamo()
+        assert item["workspace_id"] == "ws-1"
+        assert item["workspace_role"] == "member"
+        restored = Token.from_dynamo(item)
+        assert restored.workspace_id == "ws-1"
+        assert restored.workspace_role == "member"
+
+    def test_workspace_fields_absent_when_unset(self):
+        item = self._token().to_dynamo()
+        assert "workspace_id" not in item
+        assert "workspace_role" not in item
+        restored = Token.from_dynamo(item)
+        assert restored.workspace_id is None
+        assert restored.workspace_role is None

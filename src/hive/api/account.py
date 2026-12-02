@@ -20,9 +20,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from hive.api._auth import require_mgmt_user
-from hive.models import ActivityEvent, EventType
+from hive.auth.tokens import issue_mgmt_jwt
+from hive.models import ActivityEvent, EventType, WorkspaceTokenRequest, WorkspaceTokenResponse
 from hive.quota import _exempt_users, get_memory_limit, get_storage_bytes_limit
 from hive.storage import HiveStorage
+from hive.workspace_service import list_sole_owned_shared_workspaces
 
 router = APIRouter(tags=["account"])
 
@@ -57,6 +59,8 @@ class AccountDeleteRequest(BaseModel):
     description=(
         "Permanently delete all data for the authenticated user: memories, OAuth clients, "
         "and the user record itself. Requires `confirm: true` in the request body. "
+        "Blocked with 409 while the user is the sole owner of any shared workspace — "
+        "transfer ownership or delete those workspaces first. "
         "The deletion is recorded in an immutable audit log. This action cannot be undone."
     ),
     status_code=204,
@@ -64,6 +68,7 @@ class AccountDeleteRequest(BaseModel):
         400: {"description": "confirm must be true"},
         401: {"description": "Unauthorized"},
         404: {"description": "User not found"},
+        409: {"description": "User is the sole owner of one or more shared workspaces"},
     },
 )
 async def delete_account(
@@ -79,6 +84,22 @@ async def delete_account(
     user = storage.get_user_by_id(user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
+
+    # #495 — sole-owner guard: deleting the only owner of a shared workspace
+    # would orphan it for the remaining members. Block until ownership is
+    # transferred or the workspace is deleted.
+    blocking = list_sole_owned_shared_workspaces(storage, user_id)
+    if blocking:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    "You are the sole owner of one or more shared workspaces. "
+                    "Transfer ownership or delete them before deleting your account."
+                ),
+                "workspaces": [{"workspace_id": w.workspace_id, "name": w.name} for w in blocking],
+            },
+        )
 
     counts = storage.delete_user_data(user_id)
 
@@ -100,10 +121,13 @@ async def delete_account(
     summary="Export my data",
     description=(
         "Stream a JSON document containing the authenticated user's profile, "
-        "all their memories, OAuth clients, and recent activity log entries "
-        "(90-day window, matching the retention policy). Satisfies GDPR "
-        "Article 20 and CCPA §1798.100 portability rights. Rate-limited to "
-        "one export per 5 minutes per user."
+        "workspace memberships, memories, OAuth clients, and recent activity "
+        "log entries (90-day window, matching the retention policy). The "
+        "memories section covers the user's personal workspace in full plus "
+        "memories the user personally authored in shared workspaces — other "
+        "members' writes are excluded. Satisfies GDPR Article 20 and CCPA "
+        "§1798.100 portability rights. Rate-limited to one export per 5 "
+        "minutes per user."
     ),
     responses={
         401: {"description": "Unauthorized"},
@@ -142,6 +166,17 @@ async def export_account(
     today = now.date()
     dates = [(today - timedelta(days=i)).isoformat() for i in range(EXPORT_ACTIVITY_LOOKBACK_DAYS)]
 
+    # #495 — workspace-aware export scope. The user's personal workspace is
+    # exported in full; from shared workspaces only memories the user
+    # personally authored are included (other members' writes are their
+    # data, not this user's). ``iter_memories_for_export`` unions both
+    # criteria in a single table scan (OR filter) so the export cost does
+    # not double with a second pass.
+    workspaces = storage.list_workspaces_for_user(user_id)
+    personal_ws_ids = [
+        w.workspace_id for w in workspaces if w.is_personal and w.owner_user_id == user_id
+    ]
+
     def _stream() -> Iterator[str]:
         yield "{"
         yield f'"exported_at":{json.dumps(now.isoformat())},'
@@ -154,8 +189,29 @@ async def export_account(
                 "created_at": user.created_at.isoformat(),
             }
         )
-        yield ',"memories":['
-        for i, memory in enumerate(storage.iter_all_memories(owner_user_id=user_id)):
+        yield ',"workspaces":['
+        emitted_ws = 0
+        for workspace in workspaces:
+            member = storage.get_workspace_member(workspace.workspace_id, user_id)
+            if member is None:
+                # Membership vanished between the listing and this read.
+                continue
+            if emitted_ws:
+                yield ","
+            emitted_ws += 1
+            yield json.dumps(
+                {
+                    "workspace_id": workspace.workspace_id,
+                    "name": workspace.name,
+                    "description": workspace.description,
+                    "is_personal": workspace.is_personal,
+                    "role": member.role.value,
+                    "joined_at": member.joined_at.isoformat(),
+                    "created_at": workspace.created_at.isoformat(),
+                }
+            )
+        yield '],"memories":['
+        for i, memory in enumerate(storage.iter_memories_for_export(user_id, personal_ws_ids)):
             if i:
                 yield ","
             yield json.dumps(
@@ -165,6 +221,7 @@ async def export_account(
                     "value": memory.value,
                     "tags": memory.tags,
                     "owner_client_id": memory.owner_client_id,
+                    "workspace_id": memory.workspace_id,
                     "created_at": memory.created_at.isoformat(),
                     "updated_at": memory.updated_at.isoformat(),
                     "expires_at": (
@@ -426,3 +483,50 @@ async def get_account_stats(
     data = _compute_account_stats(user_id, window_days, storage, is_admin=is_admin)
     _STATS_CACHE[cache_key] = (time.time(), data)
     return data
+
+
+@router.post(
+    "/account/workspace-token",
+    summary="Re-issue the management token scoped to a workspace",
+    description=(
+        "Issue a fresh management JWT carrying `workspace_id` and "
+        "`workspace_role` claims for the requested workspace (#491). The "
+        "caller must be a member of that workspace; the role claim is stamped "
+        "from their membership record. The UI calls this when the user "
+        "switches workspace and replaces its stored token with the result."
+    ),
+    responses={
+        401: {"description": "Unauthorized"},
+        403: {"description": "Not a member of the workspace"},
+        404: {"description": "User or workspace not found"},
+    },
+)
+async def issue_workspace_token(
+    body: WorkspaceTokenRequest,
+    claims: Annotated[dict[str, Any], Depends(require_mgmt_user)],
+    storage: Annotated[HiveStorage, Depends(_storage)],
+) -> WorkspaceTokenResponse:
+    user_id: str = claims["sub"]
+
+    user = storage.get_user_by_id(user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    workspace = storage.get_workspace(body.workspace_id)
+    if workspace is None:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    member = storage.get_workspace_member(workspace.workspace_id, user_id)
+    if member is None:
+        raise HTTPException(status_code=403, detail="You are not a member of this workspace")
+
+    token = issue_mgmt_jwt(
+        user,
+        workspace_id=workspace.workspace_id,
+        workspace_role=member.role.value,
+    )
+    return WorkspaceTokenResponse(
+        token=token,
+        workspace_id=workspace.workspace_id,
+        workspace_role=member.role.value,
+    )

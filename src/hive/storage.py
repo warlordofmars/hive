@@ -6,8 +6,9 @@ Single-table design — all entities share one table.
 Table name is read from the HIVE_TABLE_NAME environment variable.
 
 GSIs:
-  TagIndex    — GSI2PK (TAG#{tag}), GSI2SK (memory_id)  → list_memories(tag)
-  ClientIndex — GSI3PK (CLIENT#{client_id})              → client lookups
+  TagIndex        — GSI2PK (TAG#{tag}), GSI2SK (memory_id) → list_memories(tag)
+  ClientIndex     — GSI3PK (CLIENT#{client_id})            → client lookups
+  ApiKeyHashIndex — key_hash (sparse, APIKEY# items only)  → API key auth lookups
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from hive.models import (
     ActivityEvent,
     ApiKey,
     AuthorizationCode,
+    BlobUpload,
     Invite,
     Memory,
     MemoryVersion,
@@ -54,9 +56,20 @@ _UID_FILTER = " AND owner_user_id = :uid"
 _WSID_FILTER = " AND workspace_id = :wsid"
 _PK_PREFIX_KEY = ":prefix"
 _SK_PK_PREFIX_EXPR = "SK = :sk AND begins_with(PK, :prefix)"
+_APIKEY_PK_PREFIX = "APIKEY#"
+
+# How long a blob_commit holds its reservation claim (#718); comfortably
+# longer than the 30 s Lambda timeout so a crashed commit frees itself.
+_BLOB_UPLOAD_CLAIM_SECONDS = 120
 
 # Version retention
 _VERSION_RETENTION_DAYS = int(os.environ.get("HIVE_VERSION_RETENTION_DAYS", "30"))
+
+# How old a KEYCLAIM item with no backing memory must be before an if-absent
+# create may treat it as a crashed-create orphan and take it over (#592).
+# Generous enough to cover the slowest legitimate create (S3 routing of a
+# large value + batched DynamoDB writes) plus cross-Lambda clock skew.
+_KEYCLAIM_GRACE_SECONDS = int(os.environ.get("HIVE_KEYCLAIM_GRACE_SECONDS", "60"))
 
 # Token lifetimes
 ACCESS_TOKEN_TTL_SECONDS = 3600  # 1 hour
@@ -105,8 +118,47 @@ class AuthCodeAlreadyUsed(Exception):
     """
 
 
+def _workspace_filter_passes(
+    memory: Memory,
+    workspace_id: str | None,
+    *,
+    workspace_scoped: bool,
+) -> bool:
+    """Evaluate the in-memory workspace filter for a hydrated memory.
+
+    ``workspace_scoped=False`` (default): a literal filter — ``workspace_id``
+    of ``None`` disables it, otherwise only exact matches pass.
+
+    ``workspace_scoped=True``: the MCP compat rules (#493) — unstamped
+    (pre-migration) memories always pass, stamped memories pass only when
+    they match ``workspace_id``, and ``workspace_id=None`` (unresolvable
+    caller) fails closed to unstamped memories only.
+    """
+    if workspace_scoped:
+        return memory.workspace_id is None or memory.workspace_id == workspace_id
+    return workspace_id is None or memory.workspace_id == workspace_id
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_claim_timestamp(raw: Any) -> datetime:
+    """Parse a KEYCLAIM item's ``created_at`` defensively.
+
+    Claims are only ever written with an aware-UTC isoformat, but a
+    malformed item must degrade to "reclaimable" (epoch — maximally old)
+    rather than crash the reclaim path and leave its key permanently
+    blocked by an unreclaimable claim. Naive datetimes are assumed UTC so
+    the subtraction against the aware ``_now()`` can never raise.
+    """
+    try:
+        parsed = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return datetime.fromtimestamp(0, tz=timezone.utc)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _encode_cursor(last_evaluated_key: dict[str, Any]) -> str:
@@ -312,6 +364,260 @@ class HiveStorage:
         # Drop the inline value — DynamoDB only keeps the pointer.
         memory.value = ""
 
+    def put_memory_if_absent(self, memory: Memory) -> bool:
+        """Atomically create a memory only if its key is not already claimed.
+
+        Key uniqueness lives on the KeyIndex GSI (``GSI1PK=KEY#{key}``), and
+        neither a GSI nor a condition on the META item (whose PK is a fresh
+        surrogate UUID) can enforce it. The atomic unit is therefore a
+        dedicated key-claim item (``PK=KEYCLAIM#{key}``, ``SK=META``) written
+        with a conditional ``PutItem`` (``attribute_not_exists(PK)``).
+        DynamoDB serialises conditional writes on the same item, so exactly
+        one of any number of concurrent callers wins the claim (#592).
+
+        A lost conditional write is not automatically "exists": the holder
+        is resolved via ``_reclaim_stale_key``, which distinguishes a claim
+        backed by a live memory (return ``False``) from a stale one — a
+        crashed create that never wrote its memory, or a memory that has
+        since expired — which is cleared and re-claimed atomically. Claim
+        lifetime is deliberately decoupled from the memory's TTL: liveness
+        is decided at conflict time against the memory item itself, so a
+        TTL later added, extended, or removed via ``remember``/the API can
+        never strand or prematurely free the claim.
+
+        Returns ``True`` when the claim and the memory write both succeed,
+        ``False`` when the key is already claimed by a live (or in-flight)
+        memory. If the memory write fails after a successful claim, the
+        claim is rolled back and the error re-raised.
+
+        Claims are released by ``delete_memory`` / ``delete_memories_by_tag``
+        so a forgotten key can be re-created. Memories created through other
+        paths (``remember``'s create branch, the management API) carry no
+        claim; callers must pair this method with a ``get_memory_by_key``
+        pre-check to preserve if-absent semantics against those.
+        """
+        if not self._try_claim_key(memory) and not self._reclaim_stale_key(memory):
+            return False
+        try:
+            self.put_memory(memory)
+        except Exception:
+            # Roll back the claim so a failed create doesn't poison the key.
+            self._release_key_claim(memory.key, memory.memory_id)
+            raise
+        return True
+
+    def _try_claim_key(self, memory: Memory) -> bool:
+        """Conditionally write the key-claim item for ``memory``.
+
+        Returns ``True`` when the claim was won, ``False`` when another
+        claim already holds the key. Any other DynamoDB error re-raises.
+        """
+        claim: dict[str, Any] = {
+            "PK": f"KEYCLAIM#{memory.key}",
+            "SK": "META",
+            "key": memory.key,
+            "memory_id": memory.memory_id,
+            "created_at": _now().isoformat(),
+        }
+        try:
+            self.table.put_item(
+                Item=claim,
+                ConditionExpression=Attr("PK").not_exists(),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def _reclaim_stale_key(self, memory: Memory) -> bool:
+        """After a lost claim, decide live-vs-stale and re-claim if stale.
+
+        A claim is *stale* when its ``memory_id`` no longer resolves to a
+        live memory: either the memory expired, or a previous create
+        crashed between writing the claim and writing the memory. The
+        latter is indistinguishable from an in-flight create, so a claim
+        with no memory is only treated as stale once it is older than
+        ``_KEYCLAIM_GRACE_SECONDS`` — younger claims are reported as
+        "exists" to protect a concurrent creator mid-write.
+
+        Both reads use ``ConsistentRead`` — deciding staleness from an
+        eventually-consistent replica could miss a just-committed memory
+        and clear a live claim. The stale claim is deleted *conditionally*
+        on its observed ``memory_id`` so a claim that changed hands in the
+        meantime is never cleared out from under its new owner; the
+        conditional put is then retried exactly once. At most one of any
+        number of concurrent reclaimers can pass the conditional delete,
+        so single-create is preserved.
+        """
+        holder = (
+            self.table.get_item(
+                Key={"PK": f"KEYCLAIM#{memory.key}", "SK": "META"},
+                ConsistentRead=True,
+            )
+        ).get("Item")
+        if holder is not None:
+            # Defensive .get — a malformed claim (no memory_id) must degrade
+            # to "stale" rather than crash and leave its key blocked.
+            holder_memory_id = holder.get("memory_id")
+            meta = None
+            if holder_memory_id is not None:
+                meta = (
+                    self.table.get_item(
+                        Key={"PK": f"MEMORY#{holder_memory_id}", "SK": "META"},
+                        ConsistentRead=True,
+                    )
+                ).get("Item")
+            if meta is not None and not Memory.from_dynamo(meta).is_expired:
+                return False  # a live memory holds the key
+            if meta is None:
+                claimed_at = _parse_claim_timestamp(holder.get("created_at"))
+                if (_now() - claimed_at).total_seconds() < _KEYCLAIM_GRACE_SECONDS:
+                    return False  # likely an in-flight create — don't steal it
+            try:
+                self.table.delete_item(
+                    Key={"PK": f"KEYCLAIM#{memory.key}", "SK": "META"},
+                    # Delete only the claim we observed: match its memory_id,
+                    # or require the attribute still absent for a malformed
+                    # claim, so one that changed hands is never cleared.
+                    ConditionExpression=(
+                        Attr("memory_id").eq(holder_memory_id)
+                        if holder_memory_id is not None
+                        else Attr("memory_id").not_exists()
+                    ),
+                )
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                    return False  # another caller re-claimed the key first
+                raise
+        # Claim cleared (or vanished between the lost put and the read) —
+        # retry the conditional write exactly once.
+        return self._try_claim_key(memory)
+
+    def _release_key_claim(self, key: str, memory_id: str) -> None:
+        """Best-effort delete of ``key``'s claim, only if ``memory_id`` owns it.
+
+        The delete is conditional on the claim's ``memory_id`` matching the
+        memory being deleted: if duplicate same-key memories exist (possible
+        via the non-if-absent create paths, or historically from the
+        pre-#592 race), deleting one of them must not clear the claim that
+        belongs to the other, still-live memory. A failed condition is the
+        expected no-op for memories that never held a claim.
+
+        This conditionality cannot strand an orphaned claim: a claim whose
+        memory is gone is reclaimed by ``_reclaim_stale_key`` on the next
+        if-absent create once the grace period passes.
+
+        Other failures are logged and swallowed (mirroring
+        ``_delete_blob_if_needed``): by the time this runs the memory
+        delete has already happened, so a throttled claim cleanup must not
+        turn an otherwise-successful delete into an API/tool error.
+        """
+        try:
+            self.table.delete_item(
+                Key={"PK": f"KEYCLAIM#{key}", "SK": "META"},
+                ConditionExpression=Attr("memory_id").eq(memory_id),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return  # no claim, or the claim belongs to another memory
+            logger.warning("Failed to release key claim for %r (non-fatal)", key, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Blob upload reservations (#718)
+    # ------------------------------------------------------------------
+
+    def put_blob_upload(self, upload: BlobUpload) -> bool:
+        """Write ``upload`` unless another scope holds a live reservation.
+
+        Succeeds when no reservation exists for the key, or when the
+        existing one is past its commit deadline or belongs to the same
+        scope (a re-request replaces it) — and, either way, no
+        ``blob_commit`` currently holds its claim. Returns ``False`` when a different scope's live reservation,
+        or an in-flight commit, blocks the write.
+        """
+        now = int(_now().timestamp())
+        unclaimed = Attr("claimed_until").not_exists() | Attr("claimed_until").lt(now)
+        try:
+            self.table.put_item(
+                Item=upload.to_dynamo(),
+                ConditionExpression=(
+                    Attr("PK").not_exists()
+                    | (
+                        (Attr("commit_deadline_epoch").lt(now) | Attr("scope").eq(upload.scope))
+                        & unclaimed
+                    )
+                ),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def get_blob_upload(self, key: str) -> BlobUpload | None:
+        """The live reservation for ``key``, or ``None`` (missing or expired)."""
+        resp = self.table.get_item(Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"})
+        item = resp.get("Item")
+        if item is None:
+            return None
+        upload = BlobUpload.from_dynamo(item)  # type: ignore[arg-type]
+        if upload.is_expired:
+            return None
+        return upload
+
+    def claim_blob_upload(
+        self, key: str, upload_id: str, lease_seconds: int = _BLOB_UPLOAD_CLAIM_SECONDS
+    ) -> bool:
+        """Atomically claim reservation ``upload_id`` for one ``blob_commit``.
+
+        Only one commit may publish a given reservation: the claim succeeds
+        when the reservation is still ``upload_id`` (not replaced) and no
+        other commit holds an unexpired claim. While claimed, the same scope
+        can't replace the reservation either, so an older commit can never
+        publish over a newer upload. The lease outlives the Lambda timeout,
+        so a crashed commit frees the reservation on its own.
+        """
+        now = int(_now().timestamp())
+        try:
+            self.table.update_item(
+                Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"},
+                UpdateExpression="SET claimed_until = :until",
+                ConditionExpression=(
+                    Attr("upload_id").eq(upload_id)
+                    & (Attr("claimed_until").not_exists() | Attr("claimed_until").lt(now))
+                ),
+                ExpressionAttributeValues={":until": now + lease_seconds},
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def release_blob_upload_claim(self, key: str, upload_id: str) -> None:
+        """Drop ``upload_id``'s commit claim so the upload can be retried."""
+        try:
+            self.table.update_item(
+                Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"},
+                UpdateExpression="REMOVE claimed_until",
+                ConditionExpression=Attr("upload_id").eq(upload_id),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
+    def delete_blob_upload(self, key: str, upload_id: str) -> None:
+        """Remove the reservation, only if it is still ``upload_id``'s."""
+        try:
+            self.table.delete_item(
+                Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"},
+                ConditionExpression=Attr("upload_id").eq(upload_id),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
     def get_memory_by_id(self, memory_id: str) -> Memory | None:
         item = self._get_memory_meta(memory_id)
         if item is None:
@@ -375,6 +681,7 @@ class HiveStorage:
         self._delete_tag_items(memory)
         self.table.delete_item(Key={"PK": f"MEMORY#{memory_id}", "SK": "META"})
         self._delete_blob_if_needed(memory)
+        self._release_key_claim(memory.key, memory.memory_id)
         return True
 
     # ------------------------------------------------------------------
@@ -426,7 +733,13 @@ class HiveStorage:
                 results.append((memory, score))
         return results
 
-    def list_distinct_tags(self, owner_user_id: str) -> list[str]:
+    def list_distinct_tags(
+        self,
+        owner_user_id: str,
+        workspace_id: str | None = None,
+        *,
+        workspace_scoped: bool = False,
+    ) -> list[str]:
         """Return the sorted distinct tags across the user account's memories.
 
         Queries the strongly-consistent USERTAG items (PK=USERTAG#{user_id},
@@ -434,6 +747,13 @@ class HiveStorage:
         ``owner_user_id`` boundary used by list_memories / summarize_context
         (#666) — and reads-your-writes without TagIndex GSI propagation lag
         (#653). The base table is never scanned.
+
+        With ``workspace_scoped=True`` the result applies the workspace compat
+        rules (#493): tag entries stamped with a foreign ``workspace_id`` are
+        dropped, unstamped entries (pre-migration rows, later stamped by
+        ``scripts/migrate_workspaces.py``) stay visible, and a ``None``
+        ``workspace_id`` (unresolvable caller) fails closed to unstamped
+        entries only. The default (``False``) keeps the account-wide view.
         """
         tags: set[str] = set()
         start_key: dict[str, Any] | None = None
@@ -441,13 +761,17 @@ class HiveStorage:
             kwargs: dict[str, Any] = {
                 "KeyConditionExpression": Key("PK").eq(f"USERTAG#{owner_user_id}")
                 & Key("SK").begins_with("TAG#"),
-                "ProjectionExpression": "SK",
+                "ProjectionExpression": "SK, workspace_id",
                 "ConsistentRead": True,
             }
             if start_key:
                 kwargs["ExclusiveStartKey"] = start_key
             resp = self.table.query(**kwargs)
             for item in resp.get("Items", []):
+                if workspace_scoped:
+                    item_ws = item.get("workspace_id")
+                    if item_ws is not None and item_ws != workspace_id:
+                        continue
                 sk = item.get("SK", "")
                 # SK = TAG#{tag}#MEMORY#{memory_id}; rsplit isolates the tag even
                 # if the tag itself contains '#'.
@@ -467,6 +791,8 @@ class HiveStorage:
         owner_user_id: str | None = None,
         owner_client_id: str | None = None,
         workspace_id: str | None = None,
+        *,
+        workspace_scoped: bool = False,
     ) -> tuple[list[Memory], str | None]:
         """Query for memories with a given tag.
 
@@ -481,6 +807,13 @@ class HiveStorage:
         the TagIndex GSI is used (eventually consistent). The ``workspace_id``
         filter is always applied in-memory on the hydrated results.
 
+        ``workspace_scoped=True`` switches the workspace filter to the compat
+        rules used by the MCP tool handlers (#493): memories stamped with a
+        foreign workspace are dropped, unstamped (pre-migration) memories stay
+        visible, and ``workspace_id=None`` (unresolvable caller) fails closed
+        to unstamped memories only. The default exact-match filter is kept for
+        callers that want a literal workspace slice.
+
         Returns (memories, next_cursor). next_cursor is None when exhausted.
         """
         if owner_user_id is not None:
@@ -492,6 +825,7 @@ class HiveStorage:
                     owner_client_id=owner_client_id,
                     limit=limit,
                     workspace_id=workspace_id,
+                    workspace_scoped=workspace_scoped,
                     start_key=decoded_cursor,
                 )
 
@@ -521,7 +855,7 @@ class HiveStorage:
                 continue
             if owner_client_id is not None and m.owner_client_id != owner_client_id:
                 continue
-            if workspace_id is not None and m.workspace_id != workspace_id:
+            if not _workspace_filter_passes(m, workspace_id, workspace_scoped=workspace_scoped):
                 continue
             memories.append(m)
 
@@ -536,6 +870,7 @@ class HiveStorage:
         owner_client_id: str | None = None,
         limit: int = 100,
         workspace_id: str | None = None,
+        workspace_scoped: bool = False,
         start_key: dict[str, Any] | None = None,
     ) -> tuple[list[Memory], str | None]:
         """Strongly-consistent tag query via USERTAG base-table items.
@@ -575,7 +910,7 @@ class HiveStorage:
                 continue
             if owner_client_id is not None and m.owner_client_id != owner_client_id:
                 continue
-            if workspace_id is not None and m.workspace_id != workspace_id:
+            if not _workspace_filter_passes(m, workspace_id, workspace_scoped=workspace_scoped):
                 continue
             memories.append(m)
 
@@ -644,6 +979,8 @@ class HiveStorage:
         owner_user_id: str | None = None,
         owner_client_id: str | None = None,
         workspace_id: str | None = None,
+        *,
+        workspace_scoped: bool = False,
     ) -> int:
         """Delete all memories with the given tag.
 
@@ -652,7 +989,11 @@ class HiveStorage:
         matching memories are deleted. Passing **no** filter deletes every
         memory with the tag across all owners, so a caller acting on behalf of
         a single tenant MUST pass its scope (``owner_client_id`` at minimum) to
-        avoid cross-tenant deletion. Returns the count of memories deleted.
+        avoid cross-tenant deletion. ``workspace_scoped=True`` applies the
+        workspace compat rules to the ``workspace_id`` filter (see
+        ``list_memories_by_tag``) so a workspace-scoped caller can never bulk
+        delete memories held by another workspace (#493). Returns the count of
+        memories deleted.
         """
         deleted = 0
         cursor: str | None = None
@@ -664,11 +1005,13 @@ class HiveStorage:
                 owner_user_id=owner_user_id,
                 owner_client_id=owner_client_id,
                 workspace_id=workspace_id,
+                workspace_scoped=workspace_scoped,
             )
             for memory in items:
                 self._delete_tag_items(memory)
                 self.table.delete_item(Key={"PK": f"MEMORY#{memory.memory_id}", "SK": "META"})
                 self._delete_blob_if_needed(memory)
+                self._release_key_claim(memory.key, memory.memory_id)
                 deleted += 1
             if cursor is None:
                 break
@@ -723,6 +1066,45 @@ class HiveStorage:
                 if start_key is None:
                     break
 
+    def iter_memories_for_export(
+        self, owner_user_id: str, workspace_ids: list[str]
+    ) -> Iterator[Memory]:
+        """Yield memories the user authored anywhere plus every memory in
+        the given (personal) workspaces, in a single table scan.
+
+        Backs the GDPR export (#495): one pass with a server-side OR
+        filter instead of one scan per criterion. This is a generator —
+        use for streaming exports only.
+        """
+        filter_expr = f"{_SK_PK_PREFIX_EXPR} AND (owner_user_id = :uid"
+        expr_vals: dict[str, Any] = {
+            ":sk": "META",
+            _PK_PREFIX_KEY: "MEMORY#",
+            ":uid": owner_user_id,
+        }
+        if workspace_ids:
+            placeholders = []
+            for i, ws_id in enumerate(workspace_ids):
+                key = f":wsid{i}"
+                expr_vals[key] = ws_id
+                placeholders.append(key)
+            filter_expr += f" OR workspace_id IN ({', '.join(placeholders)})"
+        filter_expr += ")"
+        start_key: dict[str, Any] | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "FilterExpression": filter_expr,
+                "ExpressionAttributeValues": expr_vals,
+            }
+            if start_key:
+                kwargs["ExclusiveStartKey"] = start_key
+            resp = self.table.scan(**kwargs)
+            for item in resp.get("Items", []):
+                yield Memory.from_dynamo(item)
+            start_key = resp.get("LastEvaluatedKey")
+            if start_key is None:
+                break
+
     # ------------------------------------------------------------------
     # OAuth Client management
     # ------------------------------------------------------------------
@@ -751,6 +1133,28 @@ class HiveStorage:
                 UpdateExpression="SET owner_user_id = :uid",
                 ConditionExpression="attribute_exists(PK) AND attribute_not_exists(owner_user_id)",
                 ExpressionAttributeValues={":uid": user_id},
+            )
+            return True
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def bind_client_workspace(self, client_id: str, workspace_id: str) -> bool:
+        """Atomically set a client's ``workspace_id`` iff it is currently unset.
+
+        Returns ``True`` when this call performed the binding, ``False`` when
+        the client was already workspace-bound (a concurrent bind won, the
+        client was registered with an explicit workspace, or it no longer
+        exists).  First-bind-wins at the DynamoDB layer, mirroring
+        :meth:`bind_client_owner` (#491).
+        """
+        try:
+            self.table.update_item(
+                Key={"PK": f"CLIENT#{client_id}", "SK": "META"},
+                UpdateExpression="SET workspace_id = :wid",
+                ConditionExpression="attribute_exists(PK) AND attribute_not_exists(workspace_id)",
+                ExpressionAttributeValues={":wid": workspace_id},
             )
             return True
         except ClientError as exc:
@@ -938,12 +1342,63 @@ class HiveStorage:
                 break
         return revoked
 
-    def create_access_token(self, client_id: str, scope: str) -> Token:
+    def delete_tokens_for_clients(self, client_ids: set[str]) -> int:
+        """Hard-delete every outstanding token issued to the given clients.
+
+        Used by account deletion (#588) and individual client deletion
+        (#711) — tokens do expire via their TTLs (1 hour access, 30 days
+        refresh), but a still-live access or refresh token must not keep
+        working after its owner's account or client registration is gone.
+        Token items are not projected into
+        ClientIndex, so this walks the same ``TOKEN#`` scan as
+        ``revoke_all_tokens`` and deletes matches outright: validation
+        fails immediately on the missing item, and DynamoDB TTL has
+        nothing left to clean up. The scan is strongly consistent so
+        tokens minted just before the call cannot be missed, and matches
+        are deleted by their scanned ``PK`` so a malformed row without a
+        ``jti`` attribute cannot abort the sweep. The batch writer
+        transparently chunks deletes to BatchWriteItem's 25-item limit
+        and retries unprocessed items. Returns the number of tokens
+        deleted.
+        """
+        if not client_ids:
+            return 0
+        deleted = 0
+        start_key: dict[str, Any] | None = None
+        with self.table.batch_writer() as batch:
+            while True:
+                kwargs: dict[str, Any] = {
+                    "FilterExpression": _SK_PK_PREFIX_EXPR,
+                    "ExpressionAttributeNames": {"#pk": "PK"},
+                    "ExpressionAttributeValues": {":sk": "META", _PK_PREFIX_KEY: "TOKEN#"},
+                    "ProjectionExpression": "#pk, client_id",
+                    "ConsistentRead": True,
+                }
+                if start_key:
+                    kwargs["ExclusiveStartKey"] = start_key
+                resp = self.table.scan(**kwargs)
+                for item in resp.get("Items", []):
+                    if item.get("client_id") in client_ids:
+                        batch.delete_item(Key={"PK": item["PK"], "SK": "META"})
+                        deleted += 1
+                start_key = resp.get("LastEvaluatedKey")
+                if start_key is None:
+                    break
+        return deleted
+
+    def create_access_token(
+        self,
+        client_id: str,
+        scope: str,
+        workspace_id: str | None = None,
+        workspace_role: str | None = None,
+    ) -> Token:
         """Issue and persist a standalone access token.
 
         Used by the non-rotating refresh-token grant (#693), which mints a
         fresh access token while keeping the caller's existing refresh token
-        valid instead of rotating it.
+        valid instead of rotating it.  ``workspace_id`` / ``workspace_role``
+        stamp the workspace claims (#491) carried over from the refresh token.
         """
         now = _now()
         access = Token(
@@ -952,12 +1407,25 @@ class HiveStorage:
             token_type=TokenType.access,
             issued_at=now,
             expires_at=now + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS),
+            workspace_id=workspace_id,
+            workspace_role=workspace_role,
         )
         self.put_token(access)
         return access
 
-    def create_token_pair(self, client_id: str, scope: str) -> tuple[Token, Token]:
-        """Issue a new (access_token, refresh_token) pair."""
+    def create_token_pair(
+        self,
+        client_id: str,
+        scope: str,
+        workspace_id: str | None = None,
+        workspace_role: str | None = None,
+    ) -> tuple[Token, Token]:
+        """Issue a new (access_token, refresh_token) pair.
+
+        ``workspace_id`` / ``workspace_role`` stamp the workspace claims
+        (#491) on both tokens so refresh grants can carry the scope through
+        unchanged.
+        """
         now = _now()
         access = Token(
             client_id=client_id,
@@ -965,6 +1433,8 @@ class HiveStorage:
             token_type=TokenType.access,
             issued_at=now,
             expires_at=now + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS),
+            workspace_id=workspace_id,
+            workspace_role=workspace_role,
         )
         refresh = Token(
             client_id=client_id,
@@ -972,6 +1442,8 @@ class HiveStorage:
             token_type=TokenType.refresh,
             issued_at=now,
             expires_at=now + timedelta(seconds=REFRESH_TOKEN_TTL_SECONDS),
+            workspace_id=workspace_id,
+            workspace_role=workspace_role,
         )
         self.put_token(access)
         self.put_token(refresh)
@@ -1136,8 +1608,18 @@ class HiveStorage:
         return member
 
     def get_workspace_member(self, workspace_id: str, user_id: str) -> WorkspaceMember | None:
+        """Fetch a (workspace, user) membership row.
+
+        Strongly consistent (#491): membership gates auth decisions — the
+        OAuth-callback membership check, token-issuance role stamping, and
+        the workspace-token endpoint — which often run moments after the
+        MEMBER row was written (first-login provisioning). An eventually-
+        consistent read could transiently miss that write and fail a
+        legitimate login closed.
+        """
         resp = self.table.get_item(
-            Key={"PK": f"WORKSPACE#{workspace_id}", "SK": f"MEMBER#{user_id}"}
+            Key={"PK": f"WORKSPACE#{workspace_id}", "SK": f"MEMBER#{user_id}"},
+            ConsistentRead=True,
         )
         item = resp.get("Item")
         return WorkspaceMember.from_dynamo(item) if item else None
@@ -1215,6 +1697,71 @@ class HiveStorage:
             kwargs["ExclusiveStartKey"] = lek
         return workspaces
 
+    def get_personal_workspace(self, user_id: str) -> Workspace | None:
+        """Return the user's Personal workspace, or None if they have none.
+
+        Checks the deterministic ``personal-{user_id}`` id first (workspaces
+        auto-created by the auth flows, #491) with a strongly-consistent
+        ``get_item`` — first-login provisioning reads its own write moments
+        later, so the default eventually-consistent read could transiently
+        miss it. Falls back to the ``WorkspaceMemberIndex`` GSI for Personal
+        workspaces created with random ids by the #490 migration.
+        """
+        resp = self.table.get_item(
+            Key={"PK": f"WORKSPACE#personal-{user_id}", "SK": "META"},
+            ConsistentRead=True,
+        )
+        item = resp.get("Item")
+        if item:
+            workspace = Workspace.from_dynamo(item)
+            # Trust but verify: only ensure_personal_workspace writes this id
+            # namespace, but a mis-created item squatting on the deterministic
+            # key must never cross tenancy boundaries — apply the same
+            # predicate as the GSI fallback below and fall through otherwise.
+            if workspace.is_personal and workspace.owner_user_id == user_id:
+                return workspace
+        for workspace in self.list_workspaces_for_user(user_id):
+            if workspace.is_personal and workspace.owner_user_id == user_id:
+                return workspace
+        return None
+
+    def ensure_personal_workspace(self, user: User) -> Workspace:
+        """Return the user's Personal workspace, creating it if absent (#491).
+
+        New Personal workspaces use the deterministic id
+        ``personal-{user_id}`` so concurrent first-logins converge on the same
+        item (both puts are idempotent overwrites of the same keys) instead of
+        racing the eventually-consistent GSI lookup into duplicates.
+
+        The owner MEMBER row is verified on every call, not just at creation —
+        a crash between the two writes (or a partial manual fix) must not
+        leave a Personal workspace whose owner has no membership, since role
+        resolution and the workspace-token endpoint depend on that row.
+        Mirrors the MEMBER-row repair in ``scripts/migrate_workspaces.py``.
+        The owner's role is likewise pinned to ``owner`` — a Personal
+        workspace whose owner carries any other role would stamp inconsistent
+        ``workspace_role`` claims across the login and workspace-token paths.
+        """
+        workspace = self.get_personal_workspace(user.user_id)
+        if workspace is None:
+            workspace = Workspace(
+                workspace_id=f"personal-{user.user_id}",
+                name=f"{user.email}'s Personal",
+                owner_user_id=user.user_id,
+                is_personal=True,
+            )
+            self.put_workspace(workspace)
+        member = self.get_workspace_member(workspace.workspace_id, user.user_id)
+        if member is None:
+            self.add_workspace_member(workspace.workspace_id, user.user_id, WorkspaceRole.owner)
+        elif member.role is not WorkspaceRole.owner:
+            # Personal-workspace invariant: its owner is always role=owner.
+            # update (not add) preserves the original joined_at.
+            self.update_workspace_member_role(
+                workspace.workspace_id, user.user_id, WorkspaceRole.owner
+            )
+        return workspace
+
     # ------------------------------------------------------------------
     # Workspace invites (#490) — pending invitations to join a workspace
     # ------------------------------------------------------------------
@@ -1232,6 +1779,27 @@ class HiveStorage:
         if not resp.get("Item"):
             return False
         self.table.delete_item(Key={"PK": f"INVITE#{invite_id}", "SK": "META"})
+        return True
+
+    def claim_invite(self, invite_id: str) -> bool:
+        """Atomically consume an invite via a conditional delete.
+
+        Returns True when this caller performed the delete, False when the
+        invite was already gone (never existed, TTL-expired out, or
+        concurrently redeemed). DynamoDB serialises the conditional
+        deletes, so exactly one of N concurrent claimants gets True —
+        mirrors the conditional-write pattern used for auth-code
+        redemption.
+        """
+        try:
+            self.table.delete_item(
+                Key={"PK": f"INVITE#{invite_id}", "SK": "META"},
+                ConditionExpression="attribute_exists(PK)",
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
         return True
 
     def list_pending_invites_for_email(self, email: str) -> list[Invite]:
@@ -1487,28 +2055,102 @@ class HiveStorage:
         return ApiKey.from_dynamo(item) if item else None
 
     def get_api_key_by_hash(self, key_hash: str) -> ApiKey | None:
-        """Look up an API key by its SHA-256 hash (full table scan — keys are rare)."""
-        resp = self.table.scan(
-            FilterExpression="begins_with(PK, :prefix) AND SK = :sk AND key_hash = :hash",
-            ExpressionAttributeValues={
-                _PK_PREFIX_KEY: "APIKEY#",
+        """Look up an API key by its SHA-256 hash via the ApiKeyHashIndex GSI (#589).
+
+        The index is sparse — keyed directly on the top-level ``key_hash``
+        attribute, which only APIKEY# items carry — so a single-partition
+        query replaces the previous full table scan on every API-key-
+        authenticated request.
+
+        If the query fails because the index is unavailable (still
+        backfilling after deployment, or absent on a table that predates
+        it), the lookup degrades gracefully to the legacy scan. The
+        fallback is kept permanently as resilience, not as a transitional
+        shim — auth must not hard-fail on index availability.
+        """
+        # Limit=1 with a server-side shape filter, paginating on
+        # LastEvaluatedKey. DynamoDB applies Limit *before* the
+        # FilterExpression, so a single non-paginated call could
+        # false-negative if a foreign item ever carried the same key_hash
+        # (sparse-index invariant breach); paginating restores the exact
+        # legacy scan semantics. In the normal case — the partition holds
+        # exactly one API key item — this is a single 1-item read.
+        query_kwargs: dict[str, Any] = {
+            "IndexName": "ApiKeyHashIndex",
+            "KeyConditionExpression": Key("key_hash").eq(key_hash),
+            "FilterExpression": Attr("SK").eq("META") & Attr("PK").begins_with(_APIKEY_PK_PREFIX),
+            "Limit": 1,
+        }
+        try:
+            while True:
+                resp = self.table.query(**query_kwargs)
+                items = resp.get("Items", [])
+                if items:
+                    return ApiKey.from_dynamo(items[0])
+                last_key = resp.get("LastEvaluatedKey")
+                if not last_key:
+                    return None
+                query_kwargs["ExclusiveStartKey"] = last_key
+        except ClientError as exc:
+            code = exc.response["Error"]["Code"]
+            if code not in ("ValidationException", "ResourceNotFoundException"):
+                raise
+            # The full error message is logged so an unexpected fallback
+            # cause (e.g. a genuine query bug rather than a backfilling
+            # index) is immediately diagnosable. The code is deliberately
+            # not narrowed by message substring — DynamoDB, DynamoDB Local
+            # and moto phrase these messages differently, and the fallback
+            # direction is fail-safe (a scan, the pre-GSI behaviour).
+            logger.warning(
+                "ApiKeyHashIndex unavailable (%s: %s) — falling back to table scan "
+                "for API key lookup",
+                code,
+                exc.response["Error"].get("Message", ""),
+            )
+            return self._scan_api_key_by_hash(key_hash)
+
+    def _scan_api_key_by_hash(self, key_hash: str) -> ApiKey | None:
+        """Legacy full-table-scan API key lookup — fallback for ApiKeyHashIndex.
+
+        Paginates on ``LastEvaluatedKey``: a filtered Scan can return an
+        empty page while matching items remain in later pages, and this is
+        the resilience path for API key auth — it must not false-negative.
+        """
+        scan_kwargs: dict[str, Any] = {
+            "FilterExpression": "begins_with(PK, :prefix) AND SK = :sk AND key_hash = :hash",
+            "ExpressionAttributeValues": {
+                _PK_PREFIX_KEY: _APIKEY_PK_PREFIX,
                 ":sk": "META",
                 ":hash": key_hash,
             },
-        )
-        items = resp.get("Items", [])
-        return ApiKey.from_dynamo(items[0]) if items else None
+        }
+        while True:
+            resp = self.table.scan(**scan_kwargs)
+            items = resp.get("Items", [])
+            if items:
+                return ApiKey.from_dynamo(items[0])
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                return None
+            scan_kwargs["ExclusiveStartKey"] = last_key
 
     def list_api_keys_for_user(self, owner_user_id: str) -> list[ApiKey]:
-        resp = self.table.scan(
-            FilterExpression="begins_with(PK, :prefix) AND SK = :sk AND owner_user_id = :uid",
-            ExpressionAttributeValues={
-                _PK_PREFIX_KEY: "APIKEY#",
+        scan_kwargs: dict[str, Any] = {
+            "FilterExpression": "begins_with(PK, :prefix) AND SK = :sk AND owner_user_id = :uid",
+            "ExpressionAttributeValues": {
+                _PK_PREFIX_KEY: _APIKEY_PK_PREFIX,
                 ":sk": "META",
                 ":uid": owner_user_id,
             },
-        )
-        return [ApiKey.from_dynamo(item) for item in resp.get("Items", [])]
+        }
+        keys: list[ApiKey] = []
+        while True:
+            resp = self.table.scan(**scan_kwargs)
+            keys.extend(ApiKey.from_dynamo(item) for item in resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                return keys
+            scan_kwargs["ExclusiveStartKey"] = last_key
 
     def delete_api_key(self, key_id: str) -> bool:
         resp = self.table.get_item(Key={"PK": f"APIKEY#{key_id}", "SK": "META"})
@@ -1604,15 +2246,87 @@ class HiveStorage:
         return events[:limit]
 
     # ------------------------------------------------------------------
+    # Cost Explorer response cache (#578)
+    # ------------------------------------------------------------------
+
+    def get_cost_cache(self, query_hash: str) -> dict[str, Any] | None:
+        """Return a cached Cost Explorer payload for ``query_hash``, or None.
+
+        Best-effort by design: an absent, expired, corrupt, or unreadable
+        cache entry returns None so the caller falls through to a live
+        Cost Explorer call — a cache problem must never surface as a 500.
+
+        Expiry is enforced on read because DynamoDB's TTL sweep is lazy
+        (deletion can lag the ``ttl`` timestamp by up to ~48 h); the item
+        uses the table's configured TTL attribute (``ttl``) so it is still
+        physically removed eventually.
+        """
+        try:
+            resp = self.table.get_item(Key={"PK": f"COST_CACHE#{query_hash}", "SK": "META"})
+        except Exception:
+            # Infrastructure failure — keep the stack trace, it's actionable.
+            logger.warning("cost_cache_read_failed query_hash=%s", query_hash, exc_info=True)
+            return None
+        item = resp.get("Item")
+        if not item:
+            return None
+        try:
+            if int(item["ttl"]) <= int(_now().timestamp()):
+                return None
+            payload = json.loads(item["response"])
+            if not isinstance(payload, dict):
+                raise ValueError("cached cost payload is not a JSON object")
+            return payload
+        except Exception as exc:
+            # Content-shape problem (missing ttl/response, bad JSON, wrong
+            # type) — an expected miss, not an incident: log without a
+            # traceback to keep dashboard-load noise and log cost down. The
+            # entry self-heals when the fall-through CE call writes back.
+            logger.warning("cost_cache_entry_invalid query_hash=%s error=%s", query_hash, exc)
+            return None
+
+    def put_cost_cache(
+        self,
+        query_hash: str,
+        query_params: dict[str, Any],
+        response: dict[str, Any],
+        ttl_seconds: int,
+    ) -> None:
+        """Write a Cost Explorer payload to the cache (best-effort).
+
+        The payload is stored as a JSON string (floats are not valid
+        DynamoDB numbers) with ``ttl`` set to now + ``ttl_seconds`` so the
+        table's TTL config auto-expires stale entries. ``query_params`` is
+        stored alongside for debugging only. Write failures are logged and
+        swallowed — the caller already holds the live CE response.
+        """
+        now = _now()
+        try:
+            self.table.put_item(
+                Item={
+                    "PK": f"COST_CACHE#{query_hash}",
+                    "SK": "META",
+                    "query_params": json.dumps(query_params, sort_keys=True),
+                    "response": json.dumps(response),
+                    "cached_at": now.isoformat(),
+                    "ttl": int(now.timestamp()) + ttl_seconds,
+                }
+            )
+        except Exception:
+            logger.warning("cost_cache_write_failed query_hash=%s", query_hash, exc_info=True)
+
+    # ------------------------------------------------------------------
     # Account deletion
     # ------------------------------------------------------------------
 
     def delete_user_data(self, user_id: str) -> dict[str, int]:
         """Delete all data owned by a user.
 
-        Deletes all memories, OAuth clients, and the user record.
-        Tokens are not explicitly revoked — they carry short TTLs and
-        will expire naturally. Returns counts of deleted items.
+        Deletes all memories, OAuth clients, every outstanding token
+        issued to those clients, and the user record. Tokens are
+        hard-deleted rather than left to expire via their TTLs — a
+        still-live access token must not outlive its owner's account
+        (#588). Returns counts of deleted items.
         """
         deleted_memories = 0
         cursor: str | None = None
@@ -1626,19 +2340,39 @@ class HiveStorage:
             if cursor is None:
                 break
 
-        deleted_clients = 0
+        client_ids: list[str] = []
         cursor = None
         while True:
             clients, cursor = self.list_clients(owner_user_id=user_id, limit=200, cursor=cursor)
-            for client in clients:
-                self.delete_client(client.client_id)
-                deleted_clients += 1
+            client_ids.extend(client.client_id for client in clients)
             if cursor is None:
                 break
 
+        # First sweep: revoke everything outstanding while the client
+        # records still exist — if anything below fails, a retry can
+        # rediscover the clients via list_clients and finish the job.
+        deleted_tokens = self.delete_tokens_for_clients(set(client_ids))
+
+        # Close the mint path: /oauth/token authenticates the client via
+        # get_client, so removing the client records stops a concurrent
+        # refresh grant from issuing new tokens.
+        deleted_clients = 0
+        for client_id in client_ids:
+            self.delete_client(client_id)
+            deleted_clients += 1
+
+        # Second sweep: catch tokens minted by grants in flight during
+        # the first scan. With the clients gone nothing new can be
+        # minted, so this sweep is final.
+        deleted_tokens += self.delete_tokens_for_clients(set(client_ids))
+
         self.delete_user(user_id)
 
-        return {"deleted_memories": deleted_memories, "deleted_clients": deleted_clients}
+        return {
+            "deleted_memories": deleted_memories,
+            "deleted_clients": deleted_clients,
+            "deleted_tokens": deleted_tokens,
+        }
 
     # ------------------------------------------------------------------
     # Internal helpers

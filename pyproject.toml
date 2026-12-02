@@ -2,7 +2,7 @@
 name = "hive"
 dynamic = ["version"]
 description = "Shared persistent memory MCP server for Claude agents and teams"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "aws-embedded-metrics>=3.5.0",
     "boto3>=1.42.78",
@@ -12,7 +12,7 @@ dependencies = [
     "mangum>=0.21.0",
     "pydantic>=2.12.5",
     "python-jose[cryptography]>=3.5.0",
-    "python-multipart>=0.0.22",
+    "python-multipart>=0.0.32",
     "uvicorn[standard]>=0.42.0",
 ]
 

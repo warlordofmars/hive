@@ -28,6 +28,9 @@ hive/
 │       ├── logging_config.py  # Structured JSON logging setup
 │       ├── metrics.py         # CloudWatch EMF metrics helpers
 │       ├── vector_store.py    # S3 Vectors integration for semantic search
+│       ├── blob_store.py      # S3 blob storage + presigned PUT/GET URLs
+│       ├── blob_transfer.py   # Direct-transfer checks (type sniff, sha256, TTL)
+│       ├── file_fetch.py      # SSRF-hardened file fetch for share_file
 │       ├── auth/
 │       │   ├── oauth.py       # OAuth 2.1 authorization server
 │       │   ├── dcr.py         # Dynamic Client Registration (RFC 7591)
@@ -102,6 +105,7 @@ hive/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml             # CI on PRs + deploy on push to dev/main
+│       ├── backup-test.yml    # Weekly DynamoDB PITR restore test (prod)
 │       ├── deploy-dev.yml     # Manual dev deploy (workflow_dispatch)
 │       ├── security.yml       # Scheduled security scans
 │       └── synthetic-traffic.yml  # Scheduled synthetic traffic
@@ -118,15 +122,31 @@ hive/
 - `list_memories(tag)` — list memories by tag
 - `search_memories(query)` — semantic search across memories via S3 Vectors
 - `summarize_context(topic)` — synthesize memories into a summary
+- `blob_upload_url(key, content_type, size, sha256, tags[], ttl_seconds, pin)`
+  — presigned S3 PUT for a direct image upload (bytes never pass through
+  the model)
+- `blob_commit(key)` — re-check size, sha256 and magic bytes of an upload,
+  then store it as a memory
+- `blob_download_url(key, expires_in)` — presigned S3 GET link for a file
+  memory
+- `share_file(key, file, tags[], ttl_seconds, pin)` — ChatGPT file input
+  (`openai/fileParams`); Hive fetches the file server-side
 
 ## Auth
 
 - OAuth 2.1 authorization server built into Hive (self-contained)
-- Dynamic Client Registration per RFC 7591 (required by MCP spec)
+- Dynamic Client Registration per RFC 7591 (required by MCP spec);
+  registrations may carry an optional `workspace_id` binding (#491) —
+  unbound clients bind to the authenticating user's Personal workspace
+  at the OAuth callback
 - PKCE required on all authorization code flows
 - Tokens stored in DynamoDB with TTL
+- JWTs (MCP + mgmt) carry `workspace_id` / `workspace_role` claims (#491);
+  legacy claim-free tokens fall back to the owner's Personal workspace via
+  `resolve_workspace_scope` — missing claim never breaks validation
 - All MCP and API endpoints require a valid Bearer token
-- Management UI login via Google OAuth (`/auth/login`)
+- Management UI login via Google OAuth (`/auth/login`); switch workspace by
+  re-issuing the mgmt JWT via `POST /api/account/workspace-token`
 
 ## DynamoDB single table design
 
@@ -139,12 +159,34 @@ hive/
   (immutable compliance trail, TTL via `HIVE_AUDIT_RETENTION_DAYS`,
   default 365 days; survives user-initiated activity-log purges)
 - User items: `PK=USER#{user_id}`, `SK=META`
+- Workspace items: `PK=WORKSPACE#{workspace_id}`, `SK=META`;
+  members at `SK=MEMBER#{user_id}` (#490). Personal workspaces created by
+  the auth flows use the deterministic id `personal-{user_id}` (#491);
+  migration-era ones have random ids — resolve via
+  `storage.get_personal_workspace`, never by constructing the id inline
+- Invite items: `PK=INVITE#{invite_id}`, `SK=META` (TTL enabled)
 - Mgmt state items: `PK=MGMT_STATE#{state}`, `SK=META`
   (TTL enabled, used for OAuth state parameter)
+- Key-claim items: `PK=KEYCLAIM#{key}`, `SK=META`
+  (uniqueness anchor for `remember_if_absent` conditional writes;
+  released on memory delete, stale claims reclaimed at conflict time)
+- Blob upload reservations: `PK=BLOBUPLOAD#{key}`, `SK=META`
+  (TTL enabled; one live reservation per key, held by the reserving
+  workspace scope; consumed by `blob_commit`)
 - GSIs:
   - `TagIndex` — `GSI2PK=TAG#{tag}`, `GSI2SK=memory_id` (for list_memories)
   - `ClientIdIndex` — `GSI3PK=CLIENT#{client_id}` (for client lookups)
   - `UserEmailIndex` — `PK=EMAIL#{email}` (for user lookups by email)
+  - `WorkspaceMemberIndex` — `GSI5PK=USER#{user_id}`,
+    `GSI5SK=WORKSPACE#{workspace_id}` (workspaces a user belongs to).
+    Unit/integration test fixtures that create the table must include this
+    GSI — the auth flows now resolve Personal workspaces through it
+  - `ApiKeyHashIndex` — sparse GSI keyed directly on the top-level
+    `key_hash` attribute (only `APIKEY#` items carry it) — API key auth
+    lookups (#589). `get_api_key_by_hash` falls back to the legacy table
+    scan if the index is unavailable (e.g. still backfilling), so table
+    fixtures without this GSI still work — but include it to exercise
+    the fast path
 
 ## Management UI
 
@@ -209,6 +251,8 @@ hive/
 
 Other workflows:
 
+- `backup-test.yml` — weekly DynamoDB PITR restore test against prod
+  (Sundays 03:00 UTC; opens/updates a `reliability` issue on failure)
 - `deploy-dev.yml` — manual dev deploy via `workflow_dispatch`
 - `security.yml` — scheduled security scans
 - `synthetic-traffic.yml` — scheduled synthetic load against dev environment
