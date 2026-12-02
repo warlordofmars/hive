@@ -369,3 +369,17 @@ class TestBlobUploadClaim:
             pytest.raises(ClientError, match="ProvisionedThroughputExceeded"),
         ):
             storage.release_blob_upload_claim("images/logo.png", "up-1")
+
+    def test_deadline_takeover_still_blocked_while_claimed(self, storage):
+        past = datetime.now(timezone.utc) - timedelta(seconds=5)
+        stale = _upload(
+            upload_id="up-1",
+            scope="ws-1",
+            upload_expires_at=past - timedelta(minutes=15),
+            commit_deadline=past,
+        )
+        storage.put_blob_upload(stale)
+        # A commit claimed just before the deadline is still publishing.
+        assert storage.claim_blob_upload(stale.key, "up-1") is True
+        assert storage.put_blob_upload(_upload(upload_id="up-2", scope="ws-2")) is False
+        assert _raw_item(storage, stale.key)["upload_id"] == "up-1"

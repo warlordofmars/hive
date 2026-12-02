@@ -1514,3 +1514,58 @@ class TestBlobCommitClaim:
             await server.blob_commit("quota-later", ctx=_make_ctx(jwt))
         assert _pending_keys() != []
         assert storage.claim_blob_upload("quota-later", body["upload_id"]) is True
+
+
+class TestElapsedExpiry:
+    """Copilot review on #722: never store an already-expired file."""
+
+    async def test_commit_refuses_expiry_that_passed_before_commit(self, blob_env):
+        from hive.server import blob_commit
+
+        storage, _, jwt = blob_env
+        await _reserve(jwt, "short-ttl", ttl_seconds=60)
+        _simulate_put(storage, "short-ttl", _PNG)
+        upload = storage.get_blob_upload("short-ttl")
+        upload.memory_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        storage.table.put_item(Item=upload.to_dynamo())
+        with pytest.raises(ToolError, match="expiry passed before the file was stored"):
+            await blob_commit("short-ttl", ctx=_make_ctx(jwt))
+        assert storage.get_memory_by_key("short-ttl") is None
+        # The claim is released so a retry with a new reservation is possible.
+        assert storage.claim_blob_upload("short-ttl", upload.upload_id) is True
+
+    async def test_share_file_refuses_ttl_that_elapsed_during_fetch(self, blob_env, monkeypatch):
+        import hive.server as server
+        from hive.file_fetch import FetchedFile
+
+        storage, _, jwt = blob_env
+
+        async def _slow_fetch(url, *, max_bytes):
+            return FetchedFile(data=_PNG, host="files.oaiusercontent.com", redirects=0)
+
+        monkeypatch.setattr(server, "fetch_file", _slow_fetch)
+        monkeypatch.setattr(
+            server,
+            "resolve_expiry",
+            lambda ttl, pin: datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        with pytest.raises(ToolError, match="expiry passed"):
+            await server.share_file(
+                "elapsed",
+                {"download_url": "https://files.oaiusercontent.com/x", "file_id": "file_1"},
+                ttl_seconds=1,
+                ctx=_make_ctx(jwt),
+            )
+        assert storage.get_memory_by_key("elapsed") is None
+
+    async def test_remember_blob_ignores_expiry_guard(self, blob_env):
+        """update_expiry=False paths (remember_blob) never trip the guard."""
+        import base64
+
+        from hive.server import remember_blob
+
+        storage, _, jwt = blob_env
+        await remember_blob(
+            "rb-keep", base64.b64encode(_PNG).decode(), "image/png", ctx=_make_ctx(jwt)
+        )
+        assert storage.get_memory_by_key("rb-keep") is not None

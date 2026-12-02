@@ -838,6 +838,15 @@ async def _write_blob_memory(
     memory)``. ``update_expiry=False`` keeps an existing memory's expiry
     (``remember_blob`` has no TTL parameter and never touched it).
     """
+    if update_expiry and expires_at is not None and expires_at <= datetime.now(timezone.utc):
+        # A short TTL can elapse before the bytes land (between reserving and
+        # committing, or during a share_file fetch). Writing would store an
+        # already-expired memory — or hide the file it replaces — so refuse.
+        await emit_metric("ToolErrors", operation=operation)
+        raise ToolError(
+            "The requested expiry passed before the file was stored; use a longer "
+            "ttl_seconds or pin=true."
+        )
     value_type: str = "image" if content_type.startswith("image/") else "blob"
     existing = storage.get_memory_by_key(key)
     if existing:

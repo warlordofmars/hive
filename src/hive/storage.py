@@ -530,10 +530,10 @@ class HiveStorage:
     def put_blob_upload(self, upload: BlobUpload) -> bool:
         """Write ``upload`` unless another scope holds a live reservation.
 
-        Succeeds when no reservation exists for the key, the existing one
-        is past its commit deadline, or it belongs to the same scope (a
-        re-request replaces it) and no ``blob_commit`` currently holds its
-        claim. Returns ``False`` when a different scope's live reservation,
+        Succeeds when no reservation exists for the key, or when the
+        existing one is past its commit deadline or belongs to the same
+        scope (a re-request replaces it) — and, either way, no
+        ``blob_commit`` currently holds its claim. Returns ``False`` when a different scope's live reservation,
         or an in-flight commit, blocks the write.
         """
         now = int(_now().timestamp())
@@ -543,8 +543,10 @@ class HiveStorage:
                 Item=upload.to_dynamo(),
                 ConditionExpression=(
                     Attr("PK").not_exists()
-                    | Attr("commit_deadline_epoch").lt(now)
-                    | (Attr("scope").eq(upload.scope) & unclaimed)
+                    | (
+                        (Attr("commit_deadline_epoch").lt(now) | Attr("scope").eq(upload.scope))
+                        & unclaimed
+                    )
                 ),
             )
         except ClientError as exc:
