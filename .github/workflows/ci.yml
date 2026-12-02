@@ -83,10 +83,17 @@ jobs:
         # CVE-2026-3219 affects pip 26.0.1 itself (no fix available yet)
         # PYSEC-2026-1325 affects ecdsa (transitive via python-jose);
         # no fixed release available yet
+        # PYSEC-2026-4298 affects python-jose <= 3.5.0 (no fixed release):
+        # HS256 forgery when a verifier uses a public key as the HMAC secret
+        # without restricting algorithms. Not reachable in Hive — every
+        # jwt.decode pins `algorithms` (HS256 with the shared secret in
+        # auth/tokens.py, RS256 for Google ID tokens in auth/google.py).
+        # Replacing python-jose is tracked separately.
         run: >-
           uv run pip-audit --skip-editable
           --ignore-vuln CVE-2026-3219
           --ignore-vuln PYSEC-2026-1325
+          --ignore-vuln PYSEC-2026-4298
 
       - name: npm audit
         working-directory: ui
@@ -322,7 +329,11 @@ jobs:
               });
             }
 
+      # SonarCloud is temporarily non-blocking: SONAR_TOKEN is no longer
+      # accepted. Restore by rotating the token and removing the three
+      # continue-on-error lines below (#725).
       - name: SonarCloud Scan
+        continue-on-error: true
         uses: SonarSource/sonarqube-scan-action@0303d6b62e310685c0e34d0b9cde218036885c4d # v5.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -335,6 +346,7 @@ jobs:
 
       - name: Fetch SonarCloud issues as SARIF
         if: always()
+        continue-on-error: true
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
@@ -345,6 +357,7 @@ jobs:
 
       - name: Upload SonarCloud results to GitHub Security
         if: always()
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@f94817b9f0deeb3871261446912ae8f854d1b675 # codeql-bundle-v2.25.1
         with:
           sarif_file: sonar.sarif
