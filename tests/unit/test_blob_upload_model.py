@@ -313,3 +313,59 @@ class TestDeleteBlobUpload:
             pytest.raises(ClientError, match="ProvisionedThroughputExceeded"),
         ):
             storage.delete_blob_upload("k", "up-1")
+
+
+class TestBlobUploadClaim:
+    def test_claim_succeeds_once_then_blocks_a_second_committer(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-1"))
+        assert storage.claim_blob_upload("images/logo.png", "up-1") is True
+        assert storage.claim_blob_upload("images/logo.png", "up-1") is False
+        assert int(_raw_item(storage, "images/logo.png")["claimed_until"]) > 0
+
+    def test_claim_fails_for_replaced_or_missing_reservation(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-2"))
+        assert storage.claim_blob_upload("images/logo.png", "up-1") is False
+        assert storage.claim_blob_upload("never-reserved.png", "up-1") is False
+
+    def test_expired_claim_can_be_reclaimed(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-1"))
+        assert storage.claim_blob_upload("images/logo.png", "up-1", lease_seconds=-5) is True
+        assert storage.claim_blob_upload("images/logo.png", "up-1") is True
+
+    def test_release_allows_a_retry(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-1"))
+        assert storage.claim_blob_upload("images/logo.png", "up-1") is True
+        storage.release_blob_upload_claim("images/logo.png", "up-1")
+        assert "claimed_until" not in _raw_item(storage, "images/logo.png")
+        assert storage.claim_blob_upload("images/logo.png", "up-1") is True
+
+    def test_release_for_other_upload_is_a_silent_no_op(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-2"))
+        storage.claim_blob_upload("images/logo.png", "up-2")
+        storage.release_blob_upload_claim("images/logo.png", "up-1")
+        assert "claimed_until" in _raw_item(storage, "images/logo.png")
+
+    def test_same_scope_cannot_replace_while_claimed(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-1"))
+        storage.claim_blob_upload("images/logo.png", "up-1")
+        assert storage.put_blob_upload(_upload(upload_id="up-2")) is False
+        assert storage.get_blob_upload("images/logo.png").upload_id == "up-1"
+
+    def test_same_scope_can_replace_after_claim_expires(self, storage):
+        storage.put_blob_upload(_upload(upload_id="up-1"))
+        storage.claim_blob_upload("images/logo.png", "up-1", lease_seconds=-5)
+        assert storage.put_blob_upload(_upload(upload_id="up-2")) is True
+
+    def test_claim_non_conditional_error_is_raised(self, storage):
+        with (
+            patch.object(storage.table, "update_item", side_effect=_throttled("UpdateItem")),
+            pytest.raises(ClientError, match="ProvisionedThroughputExceeded"),
+        ):
+            storage.claim_blob_upload("images/logo.png", "up-1")
+
+    def test_release_non_conditional_error_is_raised(self, storage):
+        with (
+            patch.object(storage.table, "update_item", side_effect=_throttled("UpdateItem")),
+            pytest.raises(ClientError, match="ProvisionedThroughputExceeded"),
+        ):
+            storage.release_blob_upload_claim("images/logo.png", "up-1")

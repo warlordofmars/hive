@@ -180,11 +180,12 @@ def download_filename(key: str, content_type: str) -> str:
 
     Keeps the last path segment, replaces anything outside
     ``[A-Za-z0-9._-]`` (quotes included, so the Content-Disposition
-    header can't be broken) and makes sure the extension matches the
-    content type.
+    header can't be broken), trims leading/trailing ``.``, ``_`` and
+    ``-`` and makes sure the extension matches the content type.
     """
     base = key.rstrip("/").rsplit("/", 1)[-1]
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._") or "file"
+    # Leading "-" would make the name read as an option to curl/shasum.
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip("._-") or "file"
     safe = safe[:100]
     ext = _EXTENSIONS.get(content_type, "")
     lower = safe.lower()

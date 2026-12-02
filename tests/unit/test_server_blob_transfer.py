@@ -1466,3 +1466,51 @@ class TestBlobTransferToolDescriptors:
         assert result.structuredContent["status"] == "stored"
         assert result.meta["hive"]["memory"]["key"] == "via-mcp-obj"
         assert storage.get_memory_by_key("via-mcp-obj").sha256 == _PNG_SHA
+
+
+class TestBlobCommitClaim:
+    """Copilot review on #722: one commit per reservation, no stale overwrite."""
+
+    async def test_commit_refused_while_another_commit_holds_the_claim(self, blob_env):
+        from hive.server import blob_commit
+
+        storage, _, jwt = blob_env
+        body = await _reserve(jwt, "racing")
+        _simulate_put(storage, "racing", _PNG)
+        assert storage.claim_blob_upload("racing", body["upload_id"]) is True
+        with pytest.raises(ToolError, match="already in progress"):
+            await blob_commit("racing", ctx=_make_ctx(jwt))
+        assert storage.get_memory_by_key("racing") is None
+
+    async def test_replacement_upload_blocked_during_commit(self, blob_env):
+        storage, _, jwt = blob_env
+        body = await _reserve(jwt, "swap")
+        storage.claim_blob_upload("swap", body["upload_id"])
+        with pytest.raises(ToolError, match="already in use"):
+            await _reserve(jwt, "swap")
+
+    async def test_nothing_uploaded_releases_the_claim(self, blob_env):
+        from hive.server import blob_commit
+
+        storage, _, jwt = blob_env
+        body = await _reserve(jwt, "later")
+        with pytest.raises(ToolError, match="Nothing has been uploaded"):
+            await blob_commit("later", ctx=_make_ctx(jwt))
+        # Claim released: the caller can upload and retry straight away.
+        assert storage.claim_blob_upload("later", body["upload_id"]) is True
+
+    async def test_write_failure_releases_claim_and_keeps_upload(self, blob_env, monkeypatch):
+        import hive.server as server
+
+        storage, _, jwt = blob_env
+        body = await _reserve(jwt, "quota-later")
+        _simulate_put(storage, "quota-later", _PNG)
+
+        async def _boom(*args, **kwargs):
+            raise ToolError("Storage quota exceeded")
+
+        monkeypatch.setattr(server, "_write_blob_memory", _boom)
+        with pytest.raises(ToolError, match="Storage quota exceeded"):
+            await server.blob_commit("quota-later", ctx=_make_ctx(jwt))
+        assert _pending_keys() != []
+        assert storage.claim_blob_upload("quota-later", body["upload_id"]) is True

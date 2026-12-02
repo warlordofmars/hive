@@ -223,6 +223,11 @@ class TestDownloadFilename:
     def test_leading_and_trailing_dots_underscores_stripped(self):
         assert download_filename("..hidden_", "image/gif") == "hidden.gif"
 
+    def test_leading_hyphens_stripped_so_commands_never_see_an_option(self):
+        assert download_filename("images/-preview", "image/png") == "preview.png"
+        assert download_filename("--rf", "image/png") == "rf.png"
+        assert download_filename("-", "image/png") == "file.png"
+
     def test_empty_name_falls_back_to_file(self):
         assert download_filename("", "image/png") == "file.png"
         assert download_filename("///", "image/webp") == "file.webp"

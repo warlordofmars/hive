@@ -1246,6 +1246,14 @@ async def blob_commit(
         )
 
     pending: BlobUpload = upload
+    # Claim the reservation before publishing: exactly one commit may publish
+    # it, and a replacement upload can't be overtaken by an older commit.
+    if not storage.claim_blob_upload(key, pending.upload_id):
+        await emit_metric("ToolErrors", operation="blob_commit")
+        raise ToolError(
+            f"A commit for key '{key}' is already in progress, or its upload was "
+            "replaced. Retry blob_commit shortly."
+        )
 
     def _discard() -> None:
         try:
@@ -1261,6 +1269,7 @@ async def blob_commit(
         await emit_metric("ToolErrors", operation="blob_commit")
         raise ToolError(f"Upload rejected: {exc}. Request a new upload URL.") from exc
     if raw is None:
+        storage.release_blob_upload_claim(key, pending.upload_id)
         await emit_metric("ToolErrors", operation="blob_commit")
         raise ToolError(
             f"Nothing has been uploaded for key '{key}' yet. PUT the file to the "
@@ -1279,17 +1288,23 @@ async def blob_commit(
         await emit_metric("ToolErrors", operation="blob_commit")
         raise ToolError(f"Upload rejected: {exc} Request a new upload URL.") from exc
 
-    action, memory = await _write_blob_memory(
-        storage,
-        client_id,
-        key=key,
-        raw=raw,
-        content_type=content_type,
-        tags=pending.tags,
-        sha256=digest,
-        operation="blob_commit",
-        expires_at=pending.memory_expires_at,
-    )
+    try:
+        action, memory = await _write_blob_memory(
+            storage,
+            client_id,
+            key=key,
+            raw=raw,
+            content_type=content_type,
+            tags=pending.tags,
+            sha256=digest,
+            operation="blob_commit",
+            expires_at=pending.memory_expires_at,
+        )
+    except Exception:
+        # e.g. quota exceeded or key taken meanwhile — keep the upload and
+        # let the caller retry once the cause is resolved.
+        storage.release_blob_upload_claim(key, pending.upload_id)
+        raise
     _discard()
     await _finish_blob_write(
         storage,

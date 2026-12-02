@@ -58,6 +58,10 @@ _PK_PREFIX_KEY = ":prefix"
 _SK_PK_PREFIX_EXPR = "SK = :sk AND begins_with(PK, :prefix)"
 _APIKEY_PK_PREFIX = "APIKEY#"
 
+# How long a blob_commit holds its reservation claim (#718); comfortably
+# longer than the 30 s Lambda timeout so a crashed commit frees itself.
+_BLOB_UPLOAD_CLAIM_SECONDS = 120
+
 # Version retention
 _VERSION_RETENTION_DAYS = int(os.environ.get("HIVE_VERSION_RETENTION_DAYS", "30"))
 
@@ -528,16 +532,19 @@ class HiveStorage:
 
         Succeeds when no reservation exists for the key, the existing one
         is past its commit deadline, or it belongs to the same scope (a
-        re-request replaces it). Returns ``False`` when a different scope's
-        live reservation blocks the write.
+        re-request replaces it) and no ``blob_commit`` currently holds its
+        claim. Returns ``False`` when a different scope's live reservation,
+        or an in-flight commit, blocks the write.
         """
+        now = int(_now().timestamp())
+        unclaimed = Attr("claimed_until").not_exists() | Attr("claimed_until").lt(now)
         try:
             self.table.put_item(
                 Item=upload.to_dynamo(),
                 ConditionExpression=(
                     Attr("PK").not_exists()
-                    | Attr("commit_deadline_epoch").lt(int(_now().timestamp()))
-                    | Attr("scope").eq(upload.scope)
+                    | Attr("commit_deadline_epoch").lt(now)
+                    | (Attr("scope").eq(upload.scope) & unclaimed)
                 ),
             )
         except ClientError as exc:
@@ -556,6 +563,47 @@ class HiveStorage:
         if upload.is_expired:
             return None
         return upload
+
+    def claim_blob_upload(
+        self, key: str, upload_id: str, lease_seconds: int = _BLOB_UPLOAD_CLAIM_SECONDS
+    ) -> bool:
+        """Atomically claim reservation ``upload_id`` for one ``blob_commit``.
+
+        Only one commit may publish a given reservation: the claim succeeds
+        when the reservation is still ``upload_id`` (not replaced) and no
+        other commit holds an unexpired claim. While claimed, the same scope
+        can't replace the reservation either, so an older commit can never
+        publish over a newer upload. The lease outlives the Lambda timeout,
+        so a crashed commit frees the reservation on its own.
+        """
+        now = int(_now().timestamp())
+        try:
+            self.table.update_item(
+                Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"},
+                UpdateExpression="SET claimed_until = :until",
+                ConditionExpression=(
+                    Attr("upload_id").eq(upload_id)
+                    & (Attr("claimed_until").not_exists() | Attr("claimed_until").lt(now))
+                ),
+                ExpressionAttributeValues={":until": now + lease_seconds},
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def release_blob_upload_claim(self, key: str, upload_id: str) -> None:
+        """Drop ``upload_id``'s commit claim so the upload can be retried."""
+        try:
+            self.table.update_item(
+                Key={"PK": f"BLOBUPLOAD#{key}", "SK": "META"},
+                UpdateExpression="REMOVE claimed_until",
+                ConditionExpression=Attr("upload_id").eq(upload_id),
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
 
     def delete_blob_upload(self, key: str, upload_id: str) -> None:
         """Remove the reservation, only if it is still ``upload_id``'s."""
