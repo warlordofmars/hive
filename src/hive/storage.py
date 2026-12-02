@@ -1315,6 +1315,43 @@ class HiveStorage:
                 return  # token already expired/deleted — nothing to revoke
             raise
 
+    def revoke_pre_workspace_tokens(self) -> int:
+        """Revoke live tokens minted before the workspace cutover (#730).
+
+        Only rows without a ``workspace_id`` that aren't already revoked are
+        touched, so the workspace migration's token step is a true one-time
+        cutover: CI runs the migration on every deploy, and tokens minted
+        after it (which carry the claim) must survive later deploys rather
+        than signing every client out per release. Returns the number of
+        tokens revoked by this call.
+        """
+        revoked = 0
+        start_key: dict[str, Any] | None = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "FilterExpression": (
+                    "SK = :sk AND begins_with(PK, :prefix) "
+                    "AND attribute_not_exists(workspace_id) "
+                    "AND (attribute_not_exists(revoked) OR revoked = :false)"
+                ),
+                "ExpressionAttributeValues": {
+                    ":sk": "META",
+                    _PK_PREFIX_KEY: "TOKEN#",
+                    ":false": False,
+                },
+                "ProjectionExpression": "jti",
+            }
+            if start_key:
+                kwargs["ExclusiveStartKey"] = start_key
+            resp = self.table.scan(**kwargs)
+            for item in resp.get("Items", []):
+                self.revoke_token(item["jti"])
+                revoked += 1
+            start_key = resp.get("LastEvaluatedKey")
+            if start_key is None:
+                break
+        return revoked
+
     def revoke_all_tokens(self) -> int:
         """Mark every outstanding token as revoked.
 

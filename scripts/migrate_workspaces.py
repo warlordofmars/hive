@@ -12,15 +12,18 @@ the migration:
    ``owner_user_id``.
 3. Every OAuth client's ``workspace_id`` points to the Personal workspace of
    its ``owner_user_id``.
-4. Every outstanding access/refresh token is revoked so callers re-auth with
-   a fresh token that carries the ``workspace_id`` claim (wired by #491).
+4. Every outstanding access/refresh token minted *before* the cutover (no
+   ``workspace_id``) is revoked so callers re-auth with a fresh token that
+   carries the claim (wired by #491). Tokens that already carry it are left
+   alone — CI runs this migration on every deploy (#730).
 
 The migration is **idempotent** — re-running it on a partially-migrated
 table is safe:
 
 - Users that already own a Personal workspace are skipped.
 - Memories / clients that already have a ``workspace_id`` are left alone.
-- Token revocation is a no-op on already-revoked tokens.
+- Token revocation skips already-revoked and post-cutover (claim-bearing)
+  tokens, so re-runs never sign current sessions out.
 
 Usage:
 
@@ -379,7 +382,7 @@ def run(*, dry_run: bool = False, storage: HiveStorage | None = None) -> Migrati
     if dry_run:
         logger.info("Dry-run complete; skipping token revocation", extra=vars(stats))
     else:
-        stats.tokens_revoked = store.revoke_all_tokens()
+        stats.tokens_revoked = store.revoke_pre_workspace_tokens()
 
     logger.info("Workspace migration finished: %s", stats.report())
     return stats
