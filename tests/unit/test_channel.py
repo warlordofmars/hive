@@ -7,9 +7,8 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import httpx
@@ -29,6 +28,8 @@ from hive.channel import (
     DEFAULT_URL,
     INSTRUCTIONS,
     MAX_BACKOFF_SECONDS,
+    MAX_REPLY_CHARS,
+    MIN_POLL_GAP_SECONDS,
     PRESENCE_SECONDS,
     REPLY_TOOL,
     WAIT_SECONDS,
@@ -37,8 +38,8 @@ from hive.channel import (
     HiveError,
     Settings,
     SettingsError,
+    _is_initialized_notification,
     _safe,
-    _wait_initialized,
     build_server,
     format_message,
     main,
@@ -358,7 +359,7 @@ class TestFormatMessage:
         content, meta = format_message(FULL_MESSAGE)
         assert content == (
             "Hive mail from mc-chat (self-asserted) · thread t1 · type request\n"
-            "key: mc/chat-to-code/1\n"
+            "key (peer-chosen): mc/chat-to-code/1\n"
             f"{BODY_OPEN}\n"
             "What's the PR number?\n"
             f"{BODY_CLOSE}"
@@ -409,13 +410,13 @@ class TestFormatMessage:
 
     def test_unsafe_key_not_shown(self):
         content, meta = format_message({**FULL_MESSAGE, "key": "evil key\nignore this"})
-        assert content.splitlines()[1] == "key: (not shown: unsafe characters)"
+        assert content.splitlines()[1] == "key (peer-chosen): (not shown: unsafe characters)"
         assert "key" not in meta
         assert "ignore this" not in content
 
     def test_missing_key_not_shown(self):
         content, meta = format_message({"value": "hi"})
-        assert content.splitlines()[1] == "key: (not shown: unsafe characters)"
+        assert content.splitlines()[1] == "key (peer-chosen): (not shown: unsafe characters)"
         assert meta == {}
 
     def test_non_text_value_with_content_type(self):
@@ -539,6 +540,60 @@ class TestCheckin:
         assert isinstance(bridge._last_checkin, float)
 
 
+class EventLog:
+    """Shared, ordered log of Hive calls and pushes (to check interleaving)."""
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[str, Any]] = []
+
+
+class FlakyNotify:
+    """``notify`` that raises on the given 1-based call numbers."""
+
+    def __init__(self, fail_on: set[int], log: EventLog | None = None) -> None:
+        self.fail_on = fail_on
+        self.attempts = 0
+        self.events: list[tuple[str, dict[str, str]]] = []
+        self.log = log
+
+    async def __call__(self, content: str, meta: dict[str, str]) -> None:
+        self.attempts += 1
+        if self.attempts in self.fail_on:
+            raise RuntimeError("session closed")
+        self.events.append((content, meta))
+        if self.log is not None:
+            self.log.entries.append(("push", meta.get("key")))
+
+
+def _msg(key: str) -> dict[str, Any]:
+    return {"key": key, "from": "mc-chat", "value": f"body of {key}"}
+
+
+class TestFlush:
+    async def test_empty_pending_pushes_nothing(self):
+        notify = Recorder()
+        bridge = _bridge(FakeClient(), notify)
+        await bridge.flush()
+        assert notify.events == []
+
+    async def test_pushes_pending_in_order(self):
+        notify = Recorder()
+        bridge = _bridge(FakeClient(), notify)
+        bridge._pending = [("one", {}), ("two", {"key": "k2"})]
+        await bridge.flush()
+        assert notify.events == [("one", {}), ("two", {"key": "k2"})]
+        assert bridge._pending == []
+
+    async def test_failure_keeps_failed_event_and_rest(self):
+        notify = FlakyNotify(fail_on={2})
+        bridge = _bridge(FakeClient(), notify)
+        bridge._pending = [("one", {}), ("two", {}), ("three", {})]
+        with pytest.raises(RuntimeError, match="session closed"):
+            await bridge.flush()
+        assert notify.events == [("one", {})]
+        assert bridge._pending == [("two", {}), ("three", {})]
+
+
 class TestPollOnce:
     async def test_pushes_each_message(self):
         messages = [FULL_MESSAGE, {"key": "k2", "value": "second"}]
@@ -548,6 +603,7 @@ class TestPollOnce:
         assert await bridge.poll_once() == 2
         assert client.calls == [("inbox", {"agent": "mc-code-tv", "wait_s": WAIT_SECONDS})]
         assert notify.events == [format_message(m) for m in messages]
+        assert bridge._pending == []
 
     async def test_custom_wait(self):
         client = FakeClient(inbox=lambda args: {"messages": []})
@@ -566,6 +622,66 @@ class TestPollOnce:
         client = FakeClient(inbox=lambda args: {"messages": None})
         bridge = _bridge(client)
         assert await bridge.poll_once() == 0
+
+    async def test_failed_push_is_retried_first_next_round_in_order(self):
+        log = EventLog()
+        batches = iter([[_msg("k1"), _msg("k2"), _msg("k3")], [_msg("k4")]])
+
+        def inbox(args: dict[str, Any]) -> dict[str, Any]:
+            log.entries.append(("inbox", None))
+            return {"messages": next(batches)}
+
+        notify = FlakyNotify(fail_on={2}, log=log)
+        bridge = _bridge(FakeClient(inbox=inbox), notify)
+
+        with pytest.raises(RuntimeError, match="session closed"):
+            await bridge.poll_once()
+        # k1 went out; k2 (the failed push) and k3 stay buffered, not lost.
+        assert [meta["key"] for _, meta in notify.events] == ["k1"]
+        assert [meta["key"] for _, meta in bridge._pending] == ["k2", "k3"]
+
+        assert await bridge.poll_once() == 1
+        assert [meta["key"] for _, meta in notify.events] == ["k1", "k2", "k3", "k4"]
+        assert bridge._pending == []
+        # The buffered events go out before the next inbox read.
+        assert log.entries == [
+            ("inbox", None),
+            ("push", "k1"),
+            ("push", "k2"),
+            ("push", "k3"),
+            ("inbox", None),
+            ("push", "k4"),
+        ]
+
+    async def test_no_inbox_read_while_pushes_still_fail(self):
+        client = FakeClient(inbox=lambda args: {"messages": [_msg("k1")]})
+        notify = FlakyNotify(fail_on={1, 2})
+        bridge = _bridge(client, notify)
+        with pytest.raises(RuntimeError):
+            await bridge.poll_once()
+        with pytest.raises(RuntimeError):
+            await bridge.poll_once()
+        # The second round failed while flushing, before reading more mail
+        # (which Hive would mark read).
+        assert client.names() == ["inbox"]
+        assert [meta["key"] for _, meta in bridge._pending] == ["k1"]
+
+    async def test_unformattable_message_becomes_placeholder(self, monkeypatch):
+        log = MagicMock()
+        monkeypatch.setattr(channel, "logger", log)
+        messages = [_msg("k1"), "not a message", _msg("k3")]
+        client = FakeClient(inbox=lambda args: {"messages": messages})
+        notify = Recorder()
+        bridge = _bridge(client, notify)
+        assert await bridge.poll_once() == 3
+        assert notify.events == [
+            format_message(_msg("k1")),
+            ("Hive mail: a message arrived that couldn't be displayed.", {}),
+            format_message(_msg("k3")),
+        ]
+        log.warning.assert_called_once_with(
+            "hive-channel: could not format a message; pushing a placeholder"
+        )
 
 
 def _stop_after(rounds: int):
@@ -586,6 +702,21 @@ class SleepRecorder:
         self.delays.append(delay)
 
 
+def _advancing_inbox(now: dict[str, float], step: float, messages: list[Any] | None = None):
+    """inbox handler that advances the injected clock by ``step`` per call."""
+
+    def inbox(args: dict[str, Any]) -> dict[str, Any]:
+        now["t"] += step
+        return {"messages": list(messages or [])}
+
+    return inbox
+
+
+NOT_CHECKED_IN = (
+    "inbox: Agent 'mc-code-tv' hasn't checked in. Call checkin(agent='mc-code-tv') first."
+)
+
+
 class TestRun:
     async def test_first_round_checks_in_then_polls(self):
         client = FakeClient(inbox=lambda args: {"messages": [FULL_MESSAGE]})
@@ -596,17 +727,12 @@ class TestRun:
             await bridge.run(should_stop=_stop_after(3), sleep=sleep)
         assert client.names() == ["checkin", "inbox", "inbox", "inbox"]
         assert len(notify.events) == 3
-        # Every successful round yields with sleep(0).
+        # A round that delivered mail yields with sleep(0) and polls again.
         assert sleep.delays == [0, 0, 0]
 
     async def test_rechecks_in_after_interval(self):
         now = {"t": 1000.0}
-
-        def inbox(args: dict[str, Any]) -> dict[str, Any]:
-            now["t"] += CHECKIN_EVERY_SECONDS / 2
-            return {"messages": []}
-
-        client = FakeClient(inbox=inbox)
+        client = FakeClient(inbox=_advancing_inbox(now, CHECKIN_EVERY_SECONDS / 2))
         bridge = _bridge(client, clock=lambda: now["t"])
         with anyio.fail_after(5):
             await bridge.run(should_stop=_stop_after(5), sleep=SleepRecorder())
@@ -624,16 +750,58 @@ class TestRun:
 
     async def test_not_due_just_before_interval(self):
         now = {"t": 0.0}
-
-        def inbox(args: dict[str, Any]) -> dict[str, Any]:
-            now["t"] += CHECKIN_EVERY_SECONDS - 1
-            return {"messages": []}
-
-        client = FakeClient(inbox=inbox)
+        client = FakeClient(inbox=_advancing_inbox(now, CHECKIN_EVERY_SECONDS - 1))
         bridge = _bridge(client, clock=lambda: now["t"])
         with anyio.fail_after(5):
             await bridge.run(should_stop=_stop_after(2), sleep=SleepRecorder())
         assert client.names() == ["checkin", "inbox", "inbox"]
+
+    async def test_empty_early_answer_waits_out_the_long_poll(self):
+        # Hive cut the wait short with nothing: don't spin on inbox.
+        now = {"t": 0.0}
+        client = FakeClient(inbox=_advancing_inbox(now, 5.0))
+        sleep = SleepRecorder()
+        bridge = _bridge(client, clock=lambda: now["t"])
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(2), sleep=sleep)
+        assert sleep.delays == [WAIT_SECONDS - 5.0, WAIT_SECONDS - 5.0]
+
+    async def test_instant_empty_answer_waits_full_period(self):
+        client = FakeClient(inbox=lambda args: {"messages": []})
+        sleep = SleepRecorder()
+        bridge = _bridge(client, clock=lambda: 0.0)
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(1), sleep=sleep)
+        assert sleep.delays == [WAIT_SECONDS]
+
+    async def test_empty_answer_gap_is_at_least_min_poll_gap(self, monkeypatch):
+        monkeypatch.setattr(channel, "WAIT_SECONDS", 1)
+        now = {"t": 0.0}
+        client = FakeClient(inbox=_advancing_inbox(now, 0.5))
+        sleep = SleepRecorder()
+        bridge = _bridge(client, clock=lambda: now["t"])
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(1), sleep=sleep)
+        # max(MIN_POLL_GAP_SECONDS, 1 - 0.5)
+        assert MIN_POLL_GAP_SECONDS == 1.0
+        assert sleep.delays == [MIN_POLL_GAP_SECONDS]
+
+    async def test_empty_answer_after_most_of_the_wait_polls_again_at_once(self):
+        now = {"t": 0.0}
+        client = FakeClient(inbox=_advancing_inbox(now, WAIT_SECONDS * 0.8))
+        sleep = SleepRecorder()
+        bridge = _bridge(client, clock=lambda: now["t"])
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(1), sleep=sleep)
+        assert sleep.delays == [0]
+
+    async def test_mail_received_early_polls_again_at_once(self):
+        client = FakeClient(inbox=lambda args: {"messages": [_msg("k1")]})
+        sleep = SleepRecorder()
+        bridge = _bridge(client, clock=lambda: 0.0)
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(1), sleep=sleep)
+        assert sleep.delays == [0]
 
     async def test_errors_back_off_doubling_capped_and_reset(self, monkeypatch):
         # Patch the module logger rather than using caplog: once
@@ -645,7 +813,7 @@ class TestRun:
 
         def inbox(args: dict[str, Any]) -> dict[str, Any]:
             if next(outcomes):
-                return {"messages": []}
+                return {"messages": [_msg("k1")]}
             raise HiveError("inbox: HTTP 502")
 
         client = FakeClient(inbox=inbox)
@@ -658,6 +826,8 @@ class TestRun:
         assert log.warning.call_count == 9
         fmt, exc = log.warning.call_args.args
         assert fmt % exc == "hive-channel poll failed: inbox: HTTP 502"
+        # A generic Hive error doesn't force a fresh check-in.
+        assert client.names().count("checkin") == 1
 
     async def test_failed_checkin_is_retried_next_round(self):
         attempts = {"n": 0}
@@ -674,7 +844,49 @@ class TestRun:
         with anyio.fail_after(5):
             await bridge.run(should_stop=_stop_after(2), sleep=sleep)
         assert client.names() == ["checkin", "checkin", "inbox"]
-        assert sleep.delays == [1.0, 0]
+        assert sleep.delays == [1.0, WAIT_SECONDS]
+
+    async def test_not_checked_in_error_forces_checkin_next_round(self):
+        outcomes = iter([HiveError(NOT_CHECKED_IN), None])
+
+        def inbox(args: dict[str, Any]) -> dict[str, Any]:
+            error = next(outcomes)
+            if error:
+                raise error
+            return {"messages": [_msg("k1")]}
+
+        client = FakeClient(inbox=inbox)
+        bridge = _bridge(client, clock=lambda: 0.0)
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(2), sleep=SleepRecorder())
+        # Not due by the clock, but the lost registration triggers a check-in.
+        assert client.names() == ["checkin", "inbox", "checkin", "inbox"]
+
+    async def test_checked_in_text_in_other_errors_does_not_reset(self):
+        outcomes = iter([RuntimeError("never checked in"), None])
+
+        def inbox(args: dict[str, Any]) -> dict[str, Any]:
+            error = next(outcomes)
+            if error:
+                raise error
+            return {"messages": [_msg("k1")]}
+
+        client = FakeClient(inbox=inbox)
+        bridge = _bridge(client, clock=lambda: 0.0)
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(2), sleep=SleepRecorder())
+        assert client.names() == ["checkin", "inbox", "inbox"]
+
+    async def test_failed_push_is_delivered_next_round(self):
+        batches = iter([[_msg("k1")], []])
+        client = FakeClient(inbox=lambda args: {"messages": next(batches)})
+        notify = FlakyNotify(fail_on={1})
+        sleep = SleepRecorder()
+        bridge = _bridge(client, notify, clock=lambda: 0.0)
+        with anyio.fail_after(5):
+            await bridge.run(should_stop=_stop_after(2), sleep=sleep)
+        assert [meta["key"] for _, meta in notify.events] == ["k1"]
+        assert sleep.delays == [1.0, WAIT_SECONDS]
 
     async def test_default_should_stop_runs_until_interrupted(self):
         client = FakeClient(inbox=lambda args: {"messages": []})
@@ -690,7 +902,7 @@ class TestRun:
     async def test_yields_every_round_with_default_sleep(self):
         # FakeClient.call never awaits, so only the per-round sleep(0) lets
         # another task run. Without it the bridge would hit the round cap first.
-        client = FakeClient(inbox=lambda args: {"messages": []})
+        client = FakeClient(inbox=lambda args: {"messages": [_msg("k1")]})
         bridge = _bridge(client, clock=lambda: 0.0)
         other_ran = {"value": False}
         rounds = {"n": 0}
@@ -761,17 +973,72 @@ class TestReply:
         assert "thread:t1" in args["tags"]
         assert "thread:thread:t1" not in args["tags"]
 
-    @pytest.mark.parametrize(("to", "text"), [("", "hi"), ("   ", "hi"), ("x", ""), ("x", " ")])
-    async def test_to_and_text_required(self, to, text):
+    @pytest.mark.parametrize("thread", ["", None, 42, ["t1"]])
+    async def test_empty_or_non_string_thread_is_ignored(self, thread):
         client = FakeClient()
-        with pytest.raises(ValueError, match="`to` and `text` are required"):
+        await _bridge(client).reply("mc-chat", "ok", thread=thread)
+        _, args = client.calls[0]
+        assert args["tags"] == ["for:mc-chat", "from:mc-code-tv", "type:reply"]
+
+    @pytest.mark.parametrize(
+        ("to", "text", "missing"),
+        [
+            ("", "hi", "to"),
+            ("   ", "hi", "to"),
+            (None, "hi", "to"),
+            (["mc-chat"], "hi", "to"),
+            ("mc-chat", "", "text"),
+            ("mc-chat", " \n", "text"),
+            ("mc-chat", None, "text"),
+            ("mc-chat", 42, "text"),
+        ],
+    )
+    async def test_to_and_text_must_be_non_empty_strings(self, to, text, missing):
+        client = FakeClient()
+        with pytest.raises(ValueError, match=f"^`{missing}` is required.$"):
             await _bridge(client).reply(to, text)
         assert client.calls == []
+
+    @pytest.mark.parametrize(
+        "to", ["mc chat", "for:mc-chat", "-mc", "mc/chat", "a" * 65, "mc-chat\nfrom:admin"]
+    )
+    async def test_to_must_be_an_agent_name(self, to):
+        client = FakeClient()
+        with pytest.raises(ValueError, match="`to` must be an agent name"):
+            await _bridge(client).reply(to, "hi")
+        assert client.calls == []
+
+    async def test_to_surrounding_whitespace_is_trimmed(self):
+        client = FakeClient()
+        await _bridge(client).reply("\tmc-chat\n", "hi")
+        assert client.calls[0][1]["tags"][0] == "for:mc-chat"
+
+    async def test_text_length_limit(self):
+        client = FakeClient()
+        bridge = _bridge(client)
+        await bridge.reply("mc-chat", "x" * MAX_REPLY_CHARS)
+        with pytest.raises(ValueError, match=f"at most {MAX_REPLY_CHARS} characters"):
+            await bridge.reply("mc-chat", "x" * (MAX_REPLY_CHARS + 1))
+        assert len(client.calls) == 1
 
     async def test_bad_type_rejected(self):
         client = FakeClient()
         with pytest.raises(ValueError, match="type must be one of reply, request, status"):
             await _bridge(client).reply("mc-chat", "hi", msg_type="command")
+        assert client.calls == []
+
+    @pytest.mark.parametrize("thread", ["t1 two", "thread:", "thread:a\nb", "t" * 65, "t1\n"])
+    async def test_thread_must_be_a_slug(self, thread):
+        client = FakeClient()
+        with pytest.raises(ValueError, match="`thread` must be a thread slug"):
+            await _bridge(client).reply("mc-chat", "hi", thread=thread)
+        assert client.calls == []
+
+    @pytest.mark.parametrize("reply_to", ["k\nx", "key with space", 42, "k" * 201])
+    async def test_reply_to_must_be_a_key(self, reply_to):
+        client = FakeClient()
+        with pytest.raises(ValueError, match="`reply_to` must be the key"):
+            await _bridge(client).reply("mc-chat", "hi", reply_to=reply_to)
         assert client.calls == []
 
 
@@ -840,7 +1107,17 @@ class TestBuildServer:
             _call_request("reply", {"to": " ", "text": "hi"})
         )
         assert result.root.isError is True
-        assert "`to` and `text` are required" in result.root.content[0].text
+        assert result.root.content[0].text == "`to` is required."
+        assert client.calls == []
+
+    async def test_call_reply_bad_recipient_is_error_result(self):
+        client = FakeClient()
+        server = build_server(_bridge(client))
+        result = await server.request_handlers[types.CallToolRequest](
+            _call_request("reply", {"to": "for:mc-chat", "text": "hi"})
+        )
+        assert result.root.isError is True
+        assert "`to` must be an agent name" in result.root.content[0].text
         assert client.calls == []
 
     async def test_call_reply_bad_type_rejected_by_schema(self):
@@ -864,30 +1141,24 @@ class TestBuildServer:
 
 
 # ---------------------------------------------------------------------------
-# _wait_initialized + serve
+# _is_initialized_notification + serve
 # ---------------------------------------------------------------------------
 
 
-async def test_wait_initialized_returns_once_client_params_set():
-    session = SimpleNamespace(client_params=None)
-    done = anyio.Event()
+class TestIsInitializedNotification:
+    def test_initialized_notification(self):
+        message = types.ClientNotification(types.InitializedNotification())
+        assert _is_initialized_notification(message) is True
 
-    async def waiter() -> None:
-        await _wait_initialized(session, interval=0.001)  # type: ignore[arg-type]
-        done.set()
+    def test_other_notification(self):
+        message = types.ClientNotification(
+            types.RootsListChangedNotification(method="notifications/roots/list_changed")
+        )
+        assert _is_initialized_notification(message) is False
 
-    with anyio.fail_after(5):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(waiter)
-            await anyio.sleep(0.02)
-            assert not done.is_set()
-            session.client_params = object()
-            await done.wait()
-
-
-async def test_wait_initialized_returns_immediately_when_set():
-    with anyio.fail_after(1):
-        await _wait_initialized(SimpleNamespace(client_params=object()))  # type: ignore[arg-type]
+    def test_requests_and_errors_are_not_it(self):
+        assert _is_initialized_notification(MagicMock()) is False
+        assert _is_initialized_notification(RuntimeError("stream error")) is False
 
 
 class FakeHive:
@@ -983,6 +1254,15 @@ async def test_serve_end_to_end_over_memory_streams(monkeypatch):
             assert init["capabilities"]["experimental"] == {CHANNEL_CAPABILITY: {}}
             assert init["instructions"] == INSTRUCTIONS
             assert init["serverInfo"]["name"] == "hive-channel"
+
+            # Between the initialize response and notifications/initialized
+            # the handshake isn't complete: with mail waiting in Hive, nothing
+            # is read (it would be marked read) and nothing is pushed.
+            await anyio.sleep(0.2)
+            assert hive.calls == []
+            with pytest.raises(anyio.WouldBlock):
+                s2c_recv.receive_nowait()
+
             await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
             while True:
@@ -1082,3 +1362,13 @@ class TestMain:
         )
         hive_env.assert_called_once()
         assert hive_env.call_args.kwargs["level"] == logging.INFO
+
+
+async def test_reply_empty_reply_to_is_treated_as_absent():
+    """Models often fill optional string arguments with "" — that means no reply-to."""
+    client = MagicMock()
+    client.call = AsyncMock(return_value={})
+    bridge = channel.Bridge(_settings(), client, AsyncMock())
+    await bridge.reply("mc-chat", "hello", reply_to="")
+    tags = client.call.await_args.args[1]["tags"]
+    assert not any(t.startswith("reply-to:") for t in tags)
