@@ -57,7 +57,7 @@ LISTENING_MODES = ("push", "polling", "none")
 _AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 # Thread names come from other agents' tags. Only plain slugs are echoed in
 # server-written text (the mail flag), so a tag can't smuggle instructions.
-_SAFE_THREAD = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
+_SAFE_THREAD = re.compile(r"^[A-Za-z0-9._:/-]{1,40}$")
 _INBOX_TAG = re.compile(r"^for:[A-Za-z0-9][A-Za-z0-9._:/-]{0,120}$")
 
 TRUST_NOTE = (
@@ -170,9 +170,12 @@ def scan_unread(
     delivered = set(agent.delivered)
     scan = UnreadScan()
     by_sk: dict[str, dict[str, Any]] = {}
+    # Entries already handled above a floor are re-read on every scan; read
+    # past them so they don't use up the budget for unread ones.
+    budget = max_per_inbox + min(len(delivered), DELIVERED_KEEP)
     for inbox in agent.inboxes:
         lower = agent.floors.get(inbox) or initial_floor(now)
-        entries, truncated = storage.query_inbox(agent.workspace_id, inbox, lower, max_per_inbox)
+        entries, truncated = storage.query_inbox(agent.workspace_id, inbox, lower, budget)
         scan.by_inbox[inbox] = entries
         scan.truncated = scan.truncated or truncated
         for entry in entries:
@@ -200,11 +203,16 @@ def next_read_state(
     """
     done = set(agent.delivered) | handled
     cap = (now - FLOOR_LAG).isoformat()
-    floors = dict(agent.floors)
+    # Floors of inboxes the agent no longer reads are dropped.
+    floors = {i: f for i, f in agent.floors.items() if i in agent.inboxes}
     for inbox, entries in scan.by_inbox.items():
+        if inbox not in agent.inboxes:
+            continue
         floor = floors.get(inbox)
         for entry in entries:  # oldest first
             sk = entry["SK"]
+            if floor is not None and sk <= floor:
+                continue  # already behind a floor (e.g. merged from another reader)
             if sk in done or entry.get("from") == agent.name:
                 floor = sk if floor is None or sk > floor else floor
                 continue

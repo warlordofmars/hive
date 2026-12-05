@@ -82,6 +82,7 @@ from hive.mail import (
     TRUST_NOTE,
     VALUE_LIMIT_CHARS,
     MailError,
+    initial_floor,
     mail_flag_line,
     merge_read_state,
     next_read_state,
@@ -479,6 +480,8 @@ def _mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[str, Any]
     if cached is not None and time.monotonic() - cached[0] < _MAIL_FLAG_CACHE_S:
         return cached[1]
     summaries = _compute_mail_summaries(storage, client_id)
+    if len(_MAIL_FLAG_CACHE) > 1000:
+        _MAIL_FLAG_CACHE.clear()
     _MAIL_FLAG_CACHE[client_id] = (time.monotonic(), summaries)
     return summaries
 
@@ -494,11 +497,13 @@ def _compute_mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[s
         # never report another workspace's mail.
         return None
     now = datetime.now(timezone.utc)
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    # Several sessions can share a client; report the most recently active.
+    records = [r for r in (storage.get_agent(workspace_id, n) for n in names[:10]) if r]
+    records.sort(key=lambda r: r.last_seen or epoch, reverse=True)
     summaries: list[dict[str, Any]] = []
-    for name in names[:4]:
-        agent = storage.get_agent(workspace_id, name)
-        if agent is None:
-            continue
+    for agent in records[:4]:
+        name = agent.name
         scan = scan_unread(storage, agent, now=now, max_per_inbox=100)
         summaries.append(
             {
@@ -1859,6 +1864,11 @@ async def checkin(
         presence_until=now + timedelta(seconds=presence_s),
         now=now,
     )
+    missing = [i for i in record.inboxes if i not in record.floors]
+    if missing:
+        start = initial_floor(now)
+        storage.ensure_agent_floors(workspace_id, name, missing, start)
+        record.floors.update({i: start for i in missing})
     storage.bind_client_agent(client_id, workspace_id, name)
     _MAIL_FLAG_CACHE.pop(client_id, None)
     scan = scan_unread(storage, record, now=now)
@@ -1945,29 +1955,40 @@ async def inbox(
     if record is None:
         await emit_metric("ToolErrors", operation="inbox")
         raise ToolError(f"Agent '{name}' hasn't checked in. Call checkin(agent={name!r}) first.")
+    if not peek:
+        # Marking mail read consumes it, so only a connection that checked in
+        # as this agent may do it; anyone in the workspace can still peek.
+        binding = storage.get_client_agents(client_id)
+        if binding is None or binding[0] != workspace_id or name not in binding[1]:
+            await emit_metric("ToolErrors", operation="inbox")
+            raise ToolError(
+                f"This connection hasn't checked in as '{name}'. Call "
+                f"checkin(agent={name!r}) first, or pass peek=true to only look."
+            )
     thread_filter = thread.removeprefix("thread:") if thread else None
 
     deadline = t0 + wait_s
     while True:
         scan = scan_unread(storage, record, thread=thread_filter)
+        now = datetime.now(timezone.utc)
+        messages: list[dict[str, Any]] = []
+        handled: set[str] = set()
+        for entry in scan.entries[:limit]:
+            memory = _deliverable(storage, entry, workspace_id)
+            if memory is None:
+                # Deleted, retagged or foreign — or not visible yet. Only give
+                # up on it once it's old enough that it won't appear later.
+                if now - datetime.fromisoformat(entry["created_at"]) > GONE_AFTER:
+                    handled.add(entry["SK"])
+                continue
+            messages.append(_message_view(storage, memory, entry))
+            handled.add(entry["SK"])
         remaining = deadline - time.monotonic()
-        if scan.count or remaining <= 0:
+        # Only real mail ends a wait early; entries that don't resolve to a
+        # deliverable message (yet) don't.
+        if messages or remaining <= 0:
             break
         await asyncio.sleep(min(_MAIL_POLL_INTERVAL_S, remaining))
-
-    now = datetime.now(timezone.utc)
-    messages: list[dict[str, Any]] = []
-    handled: set[str] = set()
-    for entry in scan.entries[:limit]:
-        memory = _deliverable(storage, entry, workspace_id)
-        if memory is None:
-            # Deleted, retagged or foreign — or not visible yet. Only give up
-            # on it once it's old enough that it won't appear later.
-            if now - datetime.fromisoformat(entry["created_at"]) > GONE_AFTER:
-                handled.add(entry["SK"])
-            continue
-        messages.append(_message_view(storage, memory, entry))
-        handled.add(entry["SK"])
 
     waited = round(time.monotonic() - t0, 1)
     result = {
@@ -1985,18 +2006,19 @@ async def inbox(
     if not peek and handled:
         _commit_read_state(storage, record, scan, handled, now)
         _MAIL_FLAG_CACHE.pop(client_id, None)
-    keep_push = record.listening == "push" and record.is_live
-    # Polling extends presence but never shortens a longer check-in.
-    polling_until = now + timedelta(seconds=wait_s) + POLLING_GRACE
-    if record.presence_until is not None and record.presence_until > polling_until:
-        polling_until = record.presence_until
-    storage.touch_agent_presence(
-        workspace_id,
-        name,
-        listening=None if keep_push else "polling",
-        presence_until=polling_until,
-        now=now,
-    )
+    if not peek:
+        keep_push = record.listening == "push" and record.is_live
+        # Polling extends presence but never shortens a longer check-in.
+        polling_until = now + timedelta(seconds=wait_s) + POLLING_GRACE
+        if record.presence_until is not None and record.presence_until > polling_until:
+            polling_until = record.presence_until
+        storage.touch_agent_presence(
+            workspace_id,
+            name,
+            listening=None if keep_push else "polling",
+            presence_until=polling_until,
+            now=now,
+        )
     if wait_s > 0 and (messages or waited < wait_s * 0.8):
         # Only a wait that sat idle the whole time is free of the daily
         # budget; one that returned mail (or early) counts like any call.

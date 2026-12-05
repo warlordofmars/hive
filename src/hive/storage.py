@@ -612,7 +612,6 @@ class HiveStorage:
             ":until": presence_until.isoformat(),
             ":ttl": int(now.timestamp()) + AGENT_TTL_SECONDS,
             ":inboxes": inboxes if inboxes is not None else default_inboxes,
-            ":polling": "polling",
             ":zero": 0,
             ":empty_list": [],
             ":empty_map": {},
@@ -637,6 +636,7 @@ class HiveStorage:
             values[":listening"] = listening
             sets.append("listening = :listening")
         else:
+            values[":polling"] = "polling"
             sets.append("listening = if_not_exists(listening, :polling)")
         if status is not None:
             values[":status"] = status
@@ -650,6 +650,27 @@ class HiveStorage:
             ReturnValues="ALL_NEW",
         )
         return AgentRecord.from_dynamo(resp["Attributes"])  # type: ignore[arg-type]
+
+    def ensure_agent_floors(
+        self, workspace_id: str, name: str, inboxes: list[str], initial_floor: str
+    ) -> None:
+        """Give each inbox without a floor a fixed starting floor.
+
+        Without one, an inbox would scan a rolling "last day" window anchored
+        at read time, and mail sent during a longer absence would fall out
+        of it. Bumps ``read_version`` so a concurrent read-state save merges
+        the new floors instead of overwriting them.
+        """
+        if not inboxes:
+            return
+        names = {f"#i{n}": inbox for n, inbox in enumerate(inboxes)}
+        sets = [f"floors.#i{n} = if_not_exists(floors.#i{n}, :init)" for n in range(len(inboxes))]
+        self.table.update_item(
+            Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
+            UpdateExpression="SET " + ", ".join(sets) + " ADD read_version :one",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues={":init": initial_floor, ":one": 1},
+        )
 
     def touch_agent_presence(
         self,
@@ -1242,6 +1263,10 @@ class HiveStorage:
             )
             for memory in items:
                 self._delete_tag_items(memory)
+                self._write_inbox_items(
+                    memory.model_copy(update={"tags": []}),
+                    [{"PK": i["PK"], "SK": i["SK"]} for i in memory.to_dynamo_inbox_items()],
+                )
                 self.table.delete_item(Key={"PK": f"MEMORY#{memory.memory_id}", "SK": "META"})
                 self._delete_blob_if_needed(memory)
                 self._release_key_claim(memory.key, memory.memory_id)
