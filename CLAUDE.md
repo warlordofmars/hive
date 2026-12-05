@@ -28,6 +28,7 @@ hive/
 │       ├── logging_config.py  # Structured JSON logging setup
 │       ├── metrics.py         # CloudWatch EMF metrics helpers
 │       ├── vector_store.py    # S3 Vectors integration for semantic search
+│       ├── channel.py         # hive-channel: push agent mail into Claude Code (channels)
 │       ├── blob_store.py      # S3 blob storage + presigned PUT/GET URLs
 │       ├── blob_transfer.py   # Direct-transfer checks (type sniff, sha256, TTL)
 │       ├── file_fetch.py      # SSRF-hardened file fetch for share_file
@@ -82,6 +83,7 @@ hive/
 │   │       ├── index.js       # Custom Layout (nav-bar-content-after slot)
 │   │       └── style.css      # Dark navy navbar, brand colours
 │   ├── getting-started/       # Quick start, connect client, first memory
+│   ├── guides/                # How-to guides (hive-channel)
 │   ├── concepts/              # Memory scoping, tags, etc.
 │   ├── tools/                 # Per-tool MCP reference pages
 │   └── ui-guide/              # Management UI walkthrough
