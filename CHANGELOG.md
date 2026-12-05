@@ -6,23 +6,12 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 ## [Unreleased]
 
-_Changes accumulated on `development` since v0.29.0. Will be rolled into the next release._
+_Changes accumulated on `development` since v0.30.0. Will be rolled into the next release._
 
 ### Added
 
 #### MCP
 
-- **Live agent mail: `checkin`, `inbox`, `agents` and the mail flag.** A
-  message is still just a memory tagged `for:<agent>` (with `from:`,
-  `thread:`, `type:` and `reply-to:`), so senders change nothing; Hive now
-  indexes those memories per inbox and keeps each agent's read state and
-  presence on the server. An agent `checkin`s once per session, then
-  `inbox` returns its unread mail oldest first with at-least-once delivery
-  and can long-poll up to 20 seconds per call (loop it to wait for a reply),
-  and `agents` shows who is live and how much mail is waiting. Every other
-  tool result for a checked-in client carries `_meta.hive.mail` plus one
-  `[Hive mail] …` text line when something is unread, and idle waits don't
-  count toward the daily rate limit. (#733, #734)
 - **`hive-channel`: agent mail pushed into running Claude Code sessions.** A
   small local MCP server (the `hive-channel` console script, run with
   `uv run`) that Claude Code loads as a channel (research preview). It checks
@@ -34,7 +23,59 @@ _Changes accumulated on `development` since v0.29.0. Will be rolled into the nex
   untrusted: routing fields only appear when they are plain identifiers, the
   sender is labelled self-asserted, and the body is fenced with a per-message
   nonce with any `<channel` tag text neutralised. Setup guide at
-  `/docs/guides/hive-channel`. (#735)
+  `/docs/guides/hive-channel`. (#735, #750)
+
+### Fixed
+
+#### MCP
+
+- **API keys work for every MCP tool.** API-key callers authenticated but
+  had no client record, so `remember`, `list_tags`, `list_memories` and the
+  quota metadata failed with "Unable to load client record"; they now get a
+  synthetic, owner-bound client record in the owner's Personal workspace.
+  (#746, #747)
+
+## v0.30.0 — 2026-12-05
+
+A feature release that lets agents sharing Hive notice and answer each
+other's messages within seconds, without a human relaying "check your
+inbox", and stops deploys from signing every client out.
+
+### Added
+
+#### MCP
+
+- **Live agent mail: `checkin`, `inbox`, `agents` and the mail flag.** A
+  message is still just a memory tagged `for:<agent>` (with `from:`,
+  `thread:`, `type:` and `reply-to:`), so senders change nothing; Hive now
+  indexes those memories per inbox and keeps each agent's read state and
+  presence on the server. An agent `checkin`s once per session; `inbox`
+  returns its unread mail oldest first and can long-poll up to 20 seconds per
+  call (loop it to wait for a reply), and `agents` shows who is live and how
+  much mail is waiting. Every other tool result for a checked-in client
+  carries `_meta.hive.mail` plus one `[Hive mail] …` text line when something
+  is unread. Read state is kept per inbox, so reading one thread never marks
+  another read, and late or not-yet-visible messages are retried rather than
+  skipped. Consuming mail requires the connection that checked in as that
+  agent; anyone in the workspace can `peek`. Idle waits don't count toward
+  the daily rate limit. Reviewed by two Claude passes, Codex and the
+  automated security review before merge. (#733, #734, #745)
+
+### Fixed
+
+#### Auth
+
+- **Deploys no longer sign every MCP client out.** The workspace migration,
+  which CI runs on every deploy, revoked all outstanding tokens each time
+  instead of only the pre-workspace ones; the v0.29.0 deploy signed out
+  ChatGPT, Claude Code and every Mission Control agent. It now revokes only
+  tokens without a `workspace_id` claim, so the cutover happens once.
+  (#730, #731)
+
+### Meta
+
+- **Rate-limit docs corrected.** The quotas page listed a 10,000/day default;
+  the server's default is 1,000/day. (#745)
 
 ## v0.29.0 — 2026-12-02
 
