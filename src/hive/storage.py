@@ -28,6 +28,7 @@ from botocore.exceptions import ClientError
 from hive.logging_config import get_logger
 from hive.models import (
     ActivityEvent,
+    AgentRecord,
     ApiKey,
     AuthorizationCode,
     BlobUpload,
@@ -268,6 +269,8 @@ class HiveStorage:
         meta_item = memory.to_dynamo_meta()
         tag_items = memory.to_dynamo_tag_items()
         user_tag_items = memory.to_dynamo_user_tag_items() if memory.owner_user_id else []
+        # Agent mail (#734): index memories addressed with ``for:<agent>``.
+        user_tag_items = user_tag_items + memory.to_dynamo_inbox_items()
         try:
             if expected_version is not None:
                 # Conditional put on the META item to close the TOCTOU window
@@ -522,6 +525,69 @@ class HiveStorage:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return  # no claim, or the claim belongs to another memory
             logger.warning("Failed to release key claim for %r (non-fatal)", key, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Agent mail (#734)
+    # ------------------------------------------------------------------
+
+    def query_inbox(
+        self, workspace_id: str, inbox: str, after_sk: str, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Inbox index entries for ``inbox`` with sort key > ``after_sk``, oldest first."""
+        resp = self.table.query(
+            KeyConditionExpression=Key("PK").eq(f"INBOX#{workspace_id}#{inbox}")
+            & Key("SK").gt(after_sk),
+            ScanIndexForward=True,
+            Limit=limit,
+            ConsistentRead=True,
+        )
+        items: list[dict[str, Any]] = resp.get("Items", [])  # type: ignore[assignment]
+        return items
+
+    def get_agent(self, workspace_id: str, name: str) -> AgentRecord | None:
+        resp = self.table.get_item(
+            Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"}, ConsistentRead=True
+        )
+        item = resp.get("Item")
+        return AgentRecord.from_dynamo(item) if item else None  # type: ignore[arg-type]
+
+    def put_agent(self, agent: AgentRecord) -> None:
+        self.table.put_item(Item=agent.to_dynamo())
+
+    def list_agents(self, workspace_id: str, limit: int = 50) -> list[AgentRecord]:
+        resp = self.table.query(
+            KeyConditionExpression=Key("PK").eq(f"AGENTS#{workspace_id}")
+            & Key("SK").begins_with("AGENT#"),
+            Limit=limit,
+        )
+        return [AgentRecord.from_dynamo(i) for i in resp.get("Items", [])]  # type: ignore[arg-type]
+
+    def bind_client_agent(self, client_id: str, workspace_id: str, name: str) -> None:
+        """Remember that ``client_id`` speaks as agent ``name`` (for the mail flag).
+
+        Several Claude Code sessions can share one OAuth client, so a client
+        holds a small set of agent names. The binding expires after 30 days
+        without a check-in.
+        """
+        self.table.update_item(
+            Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"},
+            UpdateExpression="ADD agents :name SET workspace_id = :ws, updated_at = :now, #ttl = :ttl",
+            ExpressionAttributeNames={"#ttl": "ttl"},
+            ExpressionAttributeValues={
+                ":name": {name},
+                ":ws": workspace_id,
+                ":now": _now().isoformat(),
+                ":ttl": int(_now().timestamp()) + 30 * 86400,
+            },
+        )
+
+    def get_client_agents(self, client_id: str) -> tuple[str, list[str]] | None:
+        """``(workspace_id, agent names)`` bound to ``client_id``, or ``None``."""
+        resp = self.table.get_item(Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"})
+        item = resp.get("Item")
+        if not item or not item.get("agents"):
+            return None
+        return str(item["workspace_id"]), sorted(str(a) for a in item["agents"])
 
     # ------------------------------------------------------------------
     # Blob upload reservations (#718)
