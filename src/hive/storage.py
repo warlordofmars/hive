@@ -58,6 +58,8 @@ _WSID_FILTER = " AND workspace_id = :wsid"
 _PK_PREFIX_KEY = ":prefix"
 _SK_PK_PREFIX_EXPR = "SK = :sk AND begins_with(PK, :prefix)"
 _APIKEY_PK_PREFIX = "APIKEY#"
+# Client id an API-key caller authenticates as (mirrors auth.tokens).
+API_KEY_CLIENT_PREFIX = "apikey:"
 
 # Agent records (#734) expire this long after the agent was last seen.
 AGENT_TTL_SECONDS = 30 * 86400
@@ -1372,9 +1374,33 @@ class HiveStorage:
         self.table.put_item(Item=client.to_dynamo())
 
     def get_client(self, client_id: str) -> OAuthClient | None:
+        if client_id.startswith(API_KEY_CLIENT_PREFIX):
+            return self._api_key_client(client_id)
         resp = self.table.get_item(Key={"PK": f"CLIENT#{client_id}", "SK": "META"})
         item = resp.get("Item")
         return OAuthClient.from_dynamo(item) if item else None
+
+    def _api_key_client(self, client_id: str) -> OAuthClient | None:
+        """A synthetic, never-persisted client record for an API-key caller (#746).
+
+        API keys authenticate as ``apikey:<key_id>`` (see
+        ``validate_bearer_token``) but have no ``CLIENT#`` item, so every
+        tool that loads the caller's client record used to fail. API keys are
+        personal credentials: the record is owned by the key's owner and bound
+        to their Personal workspace, matching ``resolve_workspace_scope``.
+        """
+        api_key = self.get_api_key_by_id(client_id[len(API_KEY_CLIENT_PREFIX) :])
+        if api_key is None or not api_key.is_valid:
+            return None
+        workspace = self.get_personal_workspace(api_key.owner_user_id)
+        return OAuthClient(
+            client_id=client_id,
+            client_name=f"API key: {api_key.name}",
+            owner_user_id=api_key.owner_user_id,
+            scope=api_key.scope,
+            workspace_id=workspace.workspace_id if workspace else None,
+            created_at=api_key.created_at,
+        )
 
     def bind_client_owner(self, client_id: str, user_id: str) -> bool:
         """Atomically set a client's ``owner_user_id`` iff it is currently unset.
