@@ -72,7 +72,7 @@ class MailError(ValueError):
 
 def validate_agent_name(name: str) -> str:
     candidate = name.strip()
-    if not _AGENT_NAME.match(candidate):
+    if not _AGENT_NAME.fullmatch(candidate):
         raise MailError(
             "agent must be 1-64 characters of lowercase letters, digits, '.', '_' "
             "or '-', starting with a letter or digit (e.g. 'mc-code-tv')."
@@ -87,7 +87,7 @@ def validate_inboxes(agent: str, inboxes: list[str] | None) -> list[str]:
     cleaned: list[str] = []
     for tag in inboxes:
         tag = tag.strip()
-        if not _INBOX_TAG.match(tag):
+        if not _INBOX_TAG.fullmatch(tag):
             raise MailError(f"inbox {tag!r} must be a tag of the form 'for:<name>'.")
         if tag not in cleaned:
             cleaned.append(tag)
@@ -148,7 +148,7 @@ class UnreadScan:
         seen: list[str] = []
         for entry in self.entries:
             thread = entry.get("thread")
-            if thread and _SAFE_THREAD.match(thread) and thread not in seen:
+            if thread and _SAFE_THREAD.fullmatch(thread) and thread not in seen:
                 seen.append(thread)
         return seen
 

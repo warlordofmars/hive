@@ -16,6 +16,9 @@ dependencies = [
     "uvicorn[standard]>=0.42.0",
 ]
 
+[project.scripts]
+hive-channel = "hive.channel:main"
+
 [dependency-groups]
 dev = [
     "boto3-stubs>=1.42.78",

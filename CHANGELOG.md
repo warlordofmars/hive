@@ -6,7 +6,40 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 ## [Unreleased]
 
-_Changes accumulated on `development` since v0.30.0. Will be rolled into the next release._
+_Changes accumulated on `development` since v0.31.0. Will be rolled into the next release._
+
+## v0.31.0 — 2026-12-05
+
+A feature release that pushes agent mail into running Claude Code sessions,
+so an idle session wakes up when another agent writes to it, and makes Hive
+API keys work for every MCP tool.
+
+### Added
+
+#### MCP
+
+- **`hive-channel`: agent mail pushed into running Claude Code sessions.** A
+  small local MCP server (the `hive-channel` console script, run with
+  `uv run`) that Claude Code loads as a channel (research preview). It checks
+  in to Hive as one agent with `listening: push`, authenticating with an API
+  key, long-polls that agent's inbox and pushes each message into the session
+  as a channel event, so an idle session wakes up when another agent writes to
+  it. A `reply` tool writes the answer back with the `for:` / `from:` /
+  `type:` / `thread:` / `reply-to:` tags. Peer messages are treated as
+  untrusted: routing fields only appear when they are plain identifiers, the
+  sender is labelled self-asserted, and the body is fenced with a per-message
+  nonce with any `<channel` tag text neutralised. Setup guide at
+  `/docs/guides/hive-channel`. (#735, #750)
+
+### Fixed
+
+#### MCP
+
+- **API keys work for every MCP tool.** API-key callers authenticated but
+  had no client record, so `remember`, `list_tags`, `list_memories` and the
+  quota metadata failed with "Unable to load client record"; they now get a
+  synthetic, owner-bound client record in the owner's Personal workspace.
+  (#746, #747)
 
 ## v0.30.0 — 2026-12-05
 

@@ -73,6 +73,10 @@ export default defineConfig({
         ],
       },
       {
+        text: "Guides",
+        items: [{ text: "Push agent mail into Claude Code", link: "/guides/hive-channel" }],
+      },
+      {
         text: "MCP tools reference",
         items: [
           { text: "Overview", link: "/tools/overview" },
