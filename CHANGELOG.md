@@ -6,7 +6,13 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 ## [Unreleased]
 
-_Changes accumulated on `development` since v0.30.0. Will be rolled into the next release._
+_Changes accumulated on `development` since v0.31.0. Will be rolled into the next release._
+
+## v0.31.0 — 2026-12-05
+
+A feature release that pushes agent mail into running Claude Code sessions,
+so an idle session wakes up when another agent writes to it, and makes Hive
+API keys work for every MCP tool.
 
 ### Added
 
