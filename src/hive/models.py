@@ -309,49 +309,30 @@ class Memory(BaseModel):
 
 
 class AgentRecord(BaseModel):
-    """A named agent in a workspace: which inboxes it reads, how far it has
+    """A named agent in a workspace: which inboxes it reads, what it has
     read, and whether it is around to answer.
 
     Stored at ``PK=AGENTS#{workspace}``, ``SK=AGENT#{name}`` so ``agents()``
-    lists a workspace with one query. ``cursor`` is the inbox sort key of the
-    newest delivered message; ``delivered`` keeps the last few delivered
-    memory ids so the reader can re-scan a short window behind the cursor
-    (a late index write is delivered, an early one is not delivered twice).
+    lists a workspace with one query. Read state is kept per inbox:
+    ``floors[inbox]`` is an inbox sort key at or below which every entry has
+    been handled, and ``delivered`` holds the sort keys handled above a
+    floor (delivered out of order, e.g. by a thread-filtered read, or newer
+    than the floor's lag). ``read_version`` guards read-state writes so two
+    sessions sharing a name can't overwrite each other's progress.
     """
 
     workspace_id: str
     name: str
     inboxes: list[str]
-    cursor: str | None = None
+    floors: dict[str, str] = Field(default_factory=dict)
     delivered: list[str] = Field(default_factory=list)
+    read_version: int = 0
     status: str | None = None
     listening: Literal["push", "polling", "none"] = "none"
     presence_until: datetime | None = None
     last_seen: datetime | None = None
     created_at: datetime = Field(default_factory=_now_utc)
     updated_at: datetime = Field(default_factory=_now_utc)
-
-    def to_dynamo(self) -> dict[str, Any]:
-        item: dict[str, Any] = {
-            "PK": f"AGENTS#{self.workspace_id}",
-            "SK": f"AGENT#{self.name}",
-            "workspace_id": self.workspace_id,
-            "name": self.name,
-            "inboxes": self.inboxes,
-            "delivered": self.delivered,
-            "listening": self.listening,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-        }
-        if self.cursor is not None:
-            item["cursor"] = self.cursor
-        if self.status is not None:
-            item["status"] = self.status
-        if self.presence_until is not None:
-            item["presence_until"] = self.presence_until.isoformat()
-        if self.last_seen is not None:
-            item["last_seen"] = self.last_seen.isoformat()
-        return item
 
     @classmethod
     def from_dynamo(cls, item: dict[str, Any]) -> AgentRecord:
@@ -363,8 +344,9 @@ class AgentRecord(BaseModel):
             workspace_id=item["workspace_id"],
             name=item["name"],
             inboxes=list(item.get("inboxes", [])),
-            cursor=item.get("cursor"),
-            delivered=list(item.get("delivered", [])),
+            floors={str(k): str(v) for k, v in (item.get("floors") or {}).items()},
+            delivered=[str(d) for d in item.get("delivered", [])],
+            read_version=int(item.get("read_version", 0) or 0),
             status=item.get("status"),
             listening=item.get("listening", "none"),
             presence_until=_dt("presence_until"),

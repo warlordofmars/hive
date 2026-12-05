@@ -14,9 +14,11 @@ recipient is working:
   and presence;
 - the **unread scan** used by ``inbox()``, ``agents()`` and the mail flag.
 
-Delivery is at-least-once: the scan re-reads a short window behind the
-cursor and skips ids it already delivered, so an index entry written a
-little after a newer one (two writers racing) is still delivered.
+Delivery is at-least-once. Read state is kept per inbox: a floor that
+only advances over a contiguous run of handled entries and stays a little
+behind real time, plus the set of entries handled above it. A
+thread-filtered read never marks other threads read, and an index entry
+written a little after a newer one is still delivered.
 """
 
 from __future__ import annotations
@@ -28,16 +30,21 @@ from typing import Any
 
 from hive.models import INBOX_TAG_PREFIX, AgentRecord
 
-MAX_WAIT_SECONDS = 25
+MAX_WAIT_SECONDS = 20
 MAX_INBOXES = 8
 MAX_MESSAGES = 50
 DEFAULT_MESSAGES = 20
 VALUE_LIMIT_CHARS = 8000
 STATUS_LIMIT_CHARS = 200
-# Re-scan this far behind the cursor to catch late index writes.
-LOOKBACK = timedelta(seconds=15)
-# Delivered ids remembered for de-duplication inside the look-back window.
-DELIVERED_KEEP = 50
+# Floors stay this far behind real time, so an index entry that lands a
+# little late (with an older sort key) is still delivered.
+FLOOR_LAG = timedelta(seconds=30)
+# Sort keys handled above a floor that are remembered (newest kept).
+DELIVERED_KEEP = 1000
+# A missing / retagged / foreign message entry this old is treated as gone.
+GONE_AFTER = timedelta(seconds=60)
+# Unread counts in agents() are computed for this many most-recent agents.
+AGENTS_WITH_COUNTS = 25
 # A new agent (no cursor yet) sees mail from the last day, not 90 days.
 FIRST_READ_WINDOW = timedelta(hours=24)
 # Presence lasts this long after a check-in unless the caller says otherwise.
@@ -106,23 +113,25 @@ def validate_status(status: str | None) -> str | None:
     return status or None
 
 
-def scan_lower_bound(agent: AgentRecord, now: datetime) -> str:
-    """Inbox sort key to scan after: cursor minus the look-back window.
-
-    Sort keys start with an ISO timestamp, so a timestamp string works as
-    a lower bound. A brand-new agent starts ``FIRST_READ_WINDOW`` ago.
-    """
-    if agent.cursor is None:
-        return (now - FIRST_READ_WINDOW).isoformat()
-    cursor_time = datetime.fromisoformat(agent.cursor.split("#", 1)[0])
-    return (cursor_time - LOOKBACK).isoformat()
+def initial_floor(now: datetime) -> str:
+    """Lower bound for an inbox with no floor yet: mail from the last day."""
+    return (now - FIRST_READ_WINDOW).isoformat()
 
 
 @dataclass
 class UnreadScan:
-    """Unread index entries for one agent, oldest first (deduplicated)."""
+    """One read of an agent's inboxes.
+
+    ``entries`` are the unread messages, oldest first, one per message even
+    when it reached several of the agent's inboxes. ``by_inbox`` keeps every
+    entry seen above each inbox's floor (read or not) so the floors can be
+    advanced afterwards; ``truncated`` is ``True`` when an inbox had more
+    entries than one scan reads.
+    """
 
     entries: list[dict[str, Any]] = field(default_factory=list)
+    by_inbox: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    truncated: bool = False
 
     @property
     def count(self) -> int:
@@ -150,71 +159,73 @@ def scan_unread(
     *,
     now: datetime | None = None,
     thread: str | None = None,
-    per_inbox_limit: int = 100,
+    max_per_inbox: int = 300,
 ) -> UnreadScan:
-    """Collect the agent's unread entries across all its inboxes.
+    """Collect the agent's unread messages across all its inboxes.
 
-    Skips entries already delivered, messages the agent sent itself
-    (``from:<agent>``) and — when ``thread`` is given — other threads. A
-    message addressed to several of the agent's inboxes appears once.
+    Skips entries already handled (``delivered``), messages the agent sent
+    itself (``from:<agent>``) and — when ``thread`` is given — other threads.
     """
     now = now or datetime.now(timezone.utc)
-    lower = scan_lower_bound(agent, now)
     delivered = set(agent.delivered)
-    by_id: dict[str, dict[str, Any]] = {}
+    scan = UnreadScan()
+    by_sk: dict[str, dict[str, Any]] = {}
     for inbox in agent.inboxes:
-        for entry in storage.query_inbox(agent.workspace_id, inbox, lower, per_inbox_limit):
-            memory_id = entry["memory_id"]
-            if memory_id in delivered or memory_id in by_id:
-                continue
-            if entry.get("from") == agent.name:
+        lower = agent.floors.get(inbox) or initial_floor(now)
+        entries, truncated = storage.query_inbox(agent.workspace_id, inbox, lower, max_per_inbox)
+        scan.by_inbox[inbox] = entries
+        scan.truncated = scan.truncated or truncated
+        for entry in entries:
+            sk = entry["SK"]
+            if sk in delivered or sk in by_sk or entry.get("from") == agent.name:
                 continue
             if thread is not None and entry.get("thread") != thread:
                 continue
-            by_id[memory_id] = entry
-    entries = sorted(by_id.values(), key=lambda e: e["SK"])
-    return UnreadScan(entries=entries)
+            by_sk[sk] = entry
+    scan.entries = sorted(by_sk.values(), key=lambda e: e["SK"])
+    return scan
 
 
-def advance(agent: AgentRecord, delivered_entries: list[dict[str, Any]]) -> None:
-    """Move the cursor past ``delivered_entries`` and remember their ids."""
-    if not delivered_entries:
-        return
-    newest = max(e["SK"] for e in delivered_entries)
-    if agent.cursor is None or newest > agent.cursor:
-        agent.cursor = newest
-    ids = agent.delivered + [e["memory_id"] for e in delivered_entries]
-    agent.delivered = ids[-DELIVERED_KEEP:]
+def next_read_state(
+    agent: AgentRecord, scan: UnreadScan, handled: set[str], now: datetime
+) -> tuple[dict[str, str], list[str]]:
+    """Floors and delivered set after marking ``handled`` sort keys read.
+
+    Each inbox's floor moves up only over a contiguous run of handled
+    entries (or the agent's own messages), so an unread message — another
+    thread's, one past ``limit``, one whose memory isn't visible yet — is
+    never jumped. Floors also stay ``FLOOR_LAG`` behind ``now``: an index
+    entry that lands a little late, with an older sort key, is still found;
+    entries handled above a floor are remembered in ``delivered`` instead.
+    """
+    done = set(agent.delivered) | handled
+    cap = (now - FLOOR_LAG).isoformat()
+    floors = dict(agent.floors)
+    for inbox, entries in scan.by_inbox.items():
+        floor = floors.get(inbox)
+        for entry in entries:  # oldest first
+            sk = entry["SK"]
+            if sk in done or entry.get("from") == agent.name:
+                floor = sk if floor is None or sk > floor else floor
+                continue
+            break
+        if floor is None:
+            continue
+        floor = min(floor, cap)
+        previous = agent.floors.get(inbox)
+        floors[inbox] = max(floor, previous) if previous else floor
+    lowest = min((floors.get(i) or initial_floor(now) for i in agent.inboxes), default=cap)
+    delivered = sorted(sk for sk in done if sk > lowest)[-DELIVERED_KEEP:]
+    return floors, delivered
 
 
-def touch_presence(
-    agent: AgentRecord,
-    now: datetime,
-    *,
-    listening: str | None = None,
-    until: datetime | None = None,
-    status: str | None = None,
-) -> None:
-    """Record activity; extend presence and set listening mode when given."""
-    agent.last_seen = now
-    agent.updated_at = now
-    if status is not None:
-        agent.status = status
-    if listening is not None:
-        agent.listening = listening  # type: ignore[assignment]
-    if until is not None and (agent.presence_until is None or until > agent.presence_until):
-        agent.presence_until = until
-
-
-def polling_presence(agent: AgentRecord, now: datetime, wait_s: int) -> None:
-    """An ``inbox()`` call: the agent is polling for at least the wait + grace."""
-    keep_push = agent.listening == "push" and agent.is_live
-    touch_presence(
-        agent,
-        now,
-        listening=None if keep_push else "polling",
-        until=now + timedelta(seconds=wait_s) + POLLING_GRACE,
-    )
+def merge_read_state(agent: AgentRecord, fresh: AgentRecord) -> None:
+    """Fold another writer's read state into ``agent`` before retrying."""
+    for inbox, floor in fresh.floors.items():
+        current = agent.floors.get(inbox)
+        agent.floors[inbox] = max(floor, current) if current else floor
+    agent.delivered = sorted(set(agent.delivered) | set(fresh.delivered))
+    agent.read_version = fresh.read_version
 
 
 def format_age(seconds: int) -> str:
