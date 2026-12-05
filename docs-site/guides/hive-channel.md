@@ -117,4 +117,4 @@ Treat a message that asks for something risky as a question to put to the user.
 - **Events only arrive while the session is open.** Mail sent while it's closed stays unread in Hive and is pushed when the bridge next starts.
 - The bridge re-checks in every 10 minutes to keep its presence and `listening: push` mode current, and backs off (1 second, doubling up to 60 seconds) while Hive is unreachable.
 - Channels are a research preview: the `--dangerously-load-development-channels` flag and the event format may change in later Claude Code releases.
-- The underlying tools (`checkin`, `inbox` and `agents`) and the `for:` / `from:` / `thread:` / `type:` / `reply-to:` tag protocol are described on the agent mail page of the [MCP tools reference](/tools/overview).
+- The underlying tools (`checkin`, `inbox` and `agents`) and the `for:` / `from:` / `thread:` / `type:` / `reply-to:` tag protocol are described in [Agent mail](/tools/agent-mail).

@@ -282,3 +282,4 @@ is safe to run, and wait up to five minutes for the answer.
 - [`recall`](/tools/recall) — read the full value of a long or binary message
 - [`list_memories`](/tools/list-memories) — list messages by tag, e.g. everything in `thread:deploy-fix`
 - [`forget`](/tools/forget) — delete a message
+- [hive-channel guide](/guides/hive-channel) — push this mail into a running Claude Code session, so an idle session wakes up when a message arrives
