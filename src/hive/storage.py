@@ -570,13 +570,14 @@ class HiveStorage:
             "Limit": min(100, max_items),
         }
         while True:
+            kwargs["Limit"] = min(100, max_items - len(items))
             resp = self.table.query(**kwargs)
             items.extend(resp.get("Items", []))  # type: ignore[arg-type]
             start_key = resp.get("LastEvaluatedKey")
             if start_key is None:
                 return items, False
             if len(items) >= max_items:
-                return items[:max_items], True
+                return items, True
             kwargs["ExclusiveStartKey"] = start_key
 
     def get_agent(self, workspace_id: str, name: str) -> AgentRecord | None:

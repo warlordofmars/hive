@@ -499,7 +499,7 @@ def _compute_mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[s
     now = datetime.now(timezone.utc)
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     # Several sessions can share a client; report the most recently active.
-    records = [r for r in (storage.get_agent(workspace_id, n) for n in names[:10]) if r]
+    records = [r for r in (storage.get_agent(workspace_id, n) for n in names[:25]) if r]
     records.sort(key=lambda r: r.last_seen or epoch, reverse=True)
     summaries: list[dict[str, Any]] = []
     for agent in records[:4]:
@@ -2003,7 +2003,12 @@ async def inbox(
     # state, so as little work as possible stands between marking mail read
     # and handing it back.
     response = _tool_result(result, storage, client_id, mail_flag=False)
-    if not peek and handled:
+    own_mail_seen = any(
+        e.get("from") == name for entries in scan.by_inbox.values() for e in entries
+    )
+    if not peek and (handled or own_mail_seen):
+        # Own messages don't count as unread but still have to move the
+        # floor past them, or a run of them would stall the scan.
         _commit_read_state(storage, record, scan, handled, now)
         _MAIL_FLAG_CACHE.pop(client_id, None)
     if not peek:

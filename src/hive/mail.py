@@ -167,6 +167,7 @@ def scan_unread(
     itself (``from:<agent>``) and — when ``thread`` is given — other threads.
     """
     now = now or datetime.now(timezone.utc)
+    now_epoch = int(now.timestamp())
     delivered = set(agent.delivered)
     scan = UnreadScan()
     by_sk: dict[str, dict[str, Any]] = {}
@@ -182,6 +183,8 @@ def scan_unread(
             sk = entry["SK"]
             if sk in delivered or sk in by_sk or entry.get("from") == agent.name:
                 continue
+            if int(entry.get("ttl", now_epoch + 1)) <= now_epoch:
+                continue  # expired; DynamoDB TTL deletion can lag by hours
             if thread is not None and entry.get("thread") != thread:
                 continue
             by_sk[sk] = entry
