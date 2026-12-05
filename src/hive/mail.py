@@ -48,6 +48,9 @@ POLLING_GRACE = timedelta(seconds=120)
 LISTENING_MODES = ("push", "polling", "none")
 
 _AGENT_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+# Thread names come from other agents' tags. Only plain slugs are echoed in
+# server-written text (the mail flag), so a tag can't smuggle instructions.
+_SAFE_THREAD = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
 _INBOX_TAG = re.compile(r"^for:[A-Za-z0-9][A-Za-z0-9._:/-]{0,120}$")
 
 TRUST_NOTE = (
@@ -132,10 +135,11 @@ class UnreadScan:
         return max(0, int((now - oldest).total_seconds()))
 
     def threads(self) -> list[str]:
+        """Distinct thread slugs of the unread entries (safe slugs only)."""
         seen: list[str] = []
         for entry in self.entries:
             thread = entry.get("thread")
-            if thread and thread not in seen:
+            if thread and _SAFE_THREAD.match(thread) and thread not in seen:
                 seen.append(thread)
         return seen
 

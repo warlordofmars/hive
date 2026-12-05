@@ -105,6 +105,7 @@ from hive.rate_limiter import (
     DEFAULT_RATE_LIMIT_RPD,
     DEFAULT_RATE_LIMIT_RPM,
     RateLimitExceeded,
+    charge_daily,
     check_rate_limit,
 )
 from hive.storage import HiveStorage, VersionConflict
@@ -471,6 +472,10 @@ def _mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[str, Any]
     if binding is None:
         return None
     workspace_id, names = binding
+    if workspace_id != _mail_workspace(storage):
+        # Bound under a different workspace than this token resolves to:
+        # never report another workspace's mail.
+        return None
     now = datetime.now(timezone.utc)
     summaries: list[dict[str, Any]] = []
     for name in names[:4]:
@@ -1854,6 +1859,9 @@ async def inbox(
 ) -> dict[str, Any]:
     """Read your unread mail — and optionally wait for it to arrive.
 
+    Marking mail read needs the ``memories:write`` scope; ``peek=True``
+    works with read-only access.
+
     Returns messages addressed to your inboxes (``for:<agent>`` tags) that
     you haven't read yet, oldest first, and marks them read. With
     ``wait_s``, the call returns the moment a message lands, or empty when
@@ -1868,8 +1876,12 @@ async def inbox(
     if not 1 <= limit <= MAX_MESSAGES:
         raise ToolError(f"limit must be between 1 and {MAX_MESSAGES}.")
     t0 = time.monotonic()
+    # Marking mail read changes shared read state, so it needs write scope;
+    # a read-only token can still peek.
     storage, client_id = await _auth(
-        ctx, required_scope=_MEMORIES_READ_SCOPE, count_daily=wait_s == 0
+        ctx,
+        required_scope=_MEMORIES_READ_SCOPE if peek else "memories:write",
+        count_daily=wait_s == 0,
     )
     try:
         name = validate_agent_name(agent)
@@ -1905,6 +1917,10 @@ async def inbox(
     storage.put_agent(record)
     storage.bind_client_agent(client_id, workspace_id, name)
     waited = round(time.monotonic() - t0, 1)
+    if wait_s > 0 and (messages or waited < wait_s * 0.8):
+        # Only a wait that sat idle the whole time is free of the daily
+        # budget; one that returned mail (or early) counts like any call.
+        charge_daily(client_id, storage)
     logger.info(
         "Inbox for '%s': %d message(s)",
         name,
