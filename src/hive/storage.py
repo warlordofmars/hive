@@ -28,6 +28,7 @@ from botocore.exceptions import ClientError
 from hive.logging_config import get_logger
 from hive.models import (
     ActivityEvent,
+    AgentRecord,
     ApiKey,
     AuthorizationCode,
     BlobUpload,
@@ -57,6 +58,9 @@ _WSID_FILTER = " AND workspace_id = :wsid"
 _PK_PREFIX_KEY = ":prefix"
 _SK_PK_PREFIX_EXPR = "SK = :sk AND begins_with(PK, :prefix)"
 _APIKEY_PK_PREFIX = "APIKEY#"
+
+# Agent records (#734) expire this long after the agent was last seen.
+AGENT_TTL_SECONDS = 30 * 86400
 
 # How long a blob_commit holds its reservation claim (#718); comfortably
 # longer than the 30 s Lambda timeout so a crashed commit frees itself.
@@ -260,10 +264,17 @@ class HiveStorage:
                     current_version=current.version,
                 )
 
+        stale_inbox_keys: list[dict[str, str]] = []
         if existing_raw:
             old = Memory.from_dynamo(existing_raw)
             self._delete_tag_items(old)
             self.save_memory_version(old)
+            keep = {(i["PK"], i["SK"]) for i in memory.to_dynamo_inbox_items()}
+            stale_inbox_keys = [
+                {"PK": i["PK"], "SK": i["SK"]}
+                for i in old.to_dynamo_inbox_items()
+                if (i["PK"], i["SK"]) not in keep
+            ]
 
         meta_item = memory.to_dynamo_meta()
         tag_items = memory.to_dynamo_tag_items()
@@ -306,6 +317,22 @@ class HiveStorage:
                     "Memory value is too large to store (DynamoDB 400 KB item limit exceeded)."
                 ) from exc
             raise
+        self._write_inbox_items(memory, stale_inbox_keys)
+
+    def _write_inbox_items(self, memory: Memory, stale_keys: list[dict[str, str]]) -> None:
+        """Agent mail (#734): index ``for:*`` tags after the memory itself is stored.
+
+        Written in a second batch so a reader woken by an index entry finds
+        the memory; entries for ``for:`` tags removed by this write go.
+        """
+        inbox_items = memory.to_dynamo_inbox_items()
+        if not inbox_items and not stale_keys:
+            return
+        with self.table.batch_writer() as batch:
+            for key in stale_keys:
+                batch.delete_item(Key=key)
+            for item in inbox_items:
+                batch.put_item(Item=item)
 
     def _route_large_value(self, memory: Memory) -> None:
         """Offload oversized text to S3, leaving a pointer in DynamoDB.
@@ -524,6 +551,230 @@ class HiveStorage:
             logger.warning("Failed to release key claim for %r (non-fatal)", key, exc_info=True)
 
     # ------------------------------------------------------------------
+    # Agent mail (#734)
+    # ------------------------------------------------------------------
+
+    def query_inbox(
+        self, workspace_id: str, inbox: str, after_sk: str, max_items: int = 300
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Inbox entries with sort key > ``after_sk``, oldest first.
+
+        Paginates up to ``max_items``; the bool is ``True`` when more remain.
+        """
+        items: list[dict[str, Any]] = []
+        kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq(f"INBOX#{workspace_id}#{inbox}")
+            & Key("SK").gt(after_sk),
+            "ScanIndexForward": True,
+            "ConsistentRead": True,
+            "Limit": min(100, max_items),
+        }
+        while True:
+            kwargs["Limit"] = min(100, max_items - len(items))
+            resp = self.table.query(**kwargs)
+            items.extend(resp.get("Items", []))  # type: ignore[arg-type]
+            start_key = resp.get("LastEvaluatedKey")
+            if start_key is None:
+                return items, False
+            if len(items) >= max_items:
+                return items, True
+            kwargs["ExclusiveStartKey"] = start_key
+
+    def get_agent(self, workspace_id: str, name: str) -> AgentRecord | None:
+        resp = self.table.get_item(
+            Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"}, ConsistentRead=True
+        )
+        item = resp.get("Item")
+        return AgentRecord.from_dynamo(item) if item else None  # type: ignore[arg-type]
+
+    def upsert_agent_profile(
+        self,
+        workspace_id: str,
+        name: str,
+        *,
+        inboxes: list[str] | None,
+        default_inboxes: list[str],
+        status: str | None,
+        listening: str | None,
+        presence_until: datetime,
+        now: datetime,
+    ) -> AgentRecord:
+        """Create or update an agent's profile and presence (``checkin``).
+
+        Targeted ``SET``s only — read state (floors, delivered) is never
+        touched here, so a check-in can't undo a concurrent ``inbox`` read.
+        A new agent starts with ``default_inboxes`` and ``listening=polling``.
+        """
+        names: dict[str, str] = {"#ttl": "ttl", "#name": "name"}
+        values: dict[str, Any] = {
+            ":ws": workspace_id,
+            ":name": name,
+            ":now": now.isoformat(),
+            ":until": presence_until.isoformat(),
+            ":ttl": int(now.timestamp()) + AGENT_TTL_SECONDS,
+            ":inboxes": inboxes if inboxes is not None else default_inboxes,
+            ":zero": 0,
+            ":empty_list": [],
+            ":empty_map": {},
+        }
+        sets = [
+            "workspace_id = :ws",
+            "#name = :name",
+            "last_seen = :now",
+            "updated_at = :now",
+            "presence_until = :until",
+            "#ttl = :ttl",
+            "created_at = if_not_exists(created_at, :now)",
+            "read_version = if_not_exists(read_version, :zero)",
+            "delivered = if_not_exists(delivered, :empty_list)",
+            "floors = if_not_exists(floors, :empty_map)",
+        ]
+        if inboxes is not None:
+            sets.append("inboxes = :inboxes")
+        else:
+            sets.append("inboxes = if_not_exists(inboxes, :inboxes)")
+        if listening is not None:
+            values[":listening"] = listening
+            sets.append("listening = :listening")
+        else:
+            values[":polling"] = "polling"
+            sets.append("listening = if_not_exists(listening, :polling)")
+        if status is not None:
+            values[":status"] = status
+            sets.append("#status = :status")
+            names["#status"] = "status"
+        resp = self.table.update_item(
+            Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
+            UpdateExpression="SET " + ", ".join(sets),
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+            ReturnValues="ALL_NEW",
+        )
+        return AgentRecord.from_dynamo(resp["Attributes"])  # type: ignore[arg-type]
+
+    def ensure_agent_floors(
+        self, workspace_id: str, name: str, inboxes: list[str], initial_floor: str
+    ) -> None:
+        """Give each inbox without a floor a fixed starting floor.
+
+        Without one, an inbox would scan a rolling "last day" window anchored
+        at read time, and mail sent during a longer absence would fall out
+        of it. Bumps ``read_version`` so a concurrent read-state save merges
+        the new floors instead of overwriting them.
+        """
+        if not inboxes:
+            return
+        names = {f"#i{n}": inbox for n, inbox in enumerate(inboxes)}
+        sets = [f"floors.#i{n} = if_not_exists(floors.#i{n}, :init)" for n in range(len(inboxes))]
+        self.table.update_item(
+            Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
+            UpdateExpression="SET " + ", ".join(sets) + " ADD read_version :one",
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues={":init": initial_floor, ":one": 1},
+        )
+
+    def touch_agent_presence(
+        self,
+        workspace_id: str,
+        name: str,
+        *,
+        listening: str | None,
+        presence_until: datetime,
+        now: datetime,
+    ) -> None:
+        """Refresh ``last_seen``/presence after an ``inbox`` call (agent must exist)."""
+        sets = ["last_seen = :now", "updated_at = :now", "presence_until = :until", "#ttl = :ttl"]
+        values: dict[str, Any] = {
+            ":now": now.isoformat(),
+            ":until": presence_until.isoformat(),
+            ":ttl": int(now.timestamp()) + AGENT_TTL_SECONDS,
+        }
+        if listening is not None:
+            sets.append("listening = :listening")
+            values[":listening"] = listening
+        try:
+            self.table.update_item(
+                Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
+                UpdateExpression="SET " + ", ".join(sets),
+                ConditionExpression=Attr("PK").exists(),
+                ExpressionAttributeNames={"#ttl": "ttl"},
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
+    def save_agent_read_state(
+        self,
+        workspace_id: str,
+        name: str,
+        *,
+        floors: dict[str, str],
+        delivered: list[str],
+        expected_version: int,
+    ) -> bool:
+        """Write read state if nobody else has since ``expected_version``."""
+        try:
+            self.table.update_item(
+                Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
+                UpdateExpression="SET floors = :f, delivered = :d, read_version = :next",
+                ConditionExpression=Attr("read_version").eq(expected_version),
+                ExpressionAttributeValues={
+                    ":f": floors,
+                    ":d": delivered,
+                    ":next": expected_version + 1,
+                },
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return False
+            raise
+        return True
+
+    def list_agents(self, workspace_id: str, max_items: int = 500) -> list[AgentRecord]:
+        """Every agent record in the workspace (paginated, up to ``max_items``)."""
+        records: list[AgentRecord] = []
+        kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq(f"AGENTS#{workspace_id}")
+            & Key("SK").begins_with("AGENT#"),
+        }
+        while len(records) < max_items:
+            resp = self.table.query(**kwargs)
+            records.extend(AgentRecord.from_dynamo(i) for i in resp.get("Items", []))  # type: ignore[arg-type]
+            start_key = resp.get("LastEvaluatedKey")
+            if start_key is None:
+                break
+            kwargs["ExclusiveStartKey"] = start_key
+        return records[:max_items]
+
+    def bind_client_agent(self, client_id: str, workspace_id: str, name: str) -> None:
+        """Remember that ``client_id`` speaks as agent ``name`` (for the mail flag).
+
+        Several Claude Code sessions can share one OAuth client, so a client
+        holds a small set of agent names. The binding expires after 30 days
+        without a check-in.
+        """
+        self.table.update_item(
+            Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"},
+            UpdateExpression="ADD agents :name SET workspace_id = :ws, updated_at = :now, #ttl = :ttl",
+            ExpressionAttributeNames={"#ttl": "ttl"},
+            ExpressionAttributeValues={
+                ":name": {name},
+                ":ws": workspace_id,
+                ":now": _now().isoformat(),
+                ":ttl": int(_now().timestamp()) + 30 * 86400,
+            },
+        )
+
+    def get_client_agents(self, client_id: str) -> tuple[str, list[str]] | None:
+        """``(workspace_id, agent names)`` bound to ``client_id``, or ``None``."""
+        resp = self.table.get_item(Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"})
+        item = resp.get("Item")
+        if not item or not item.get("agents"):
+            return None
+        return str(item["workspace_id"]), sorted(str(a) for a in item["agents"])
+
+    # ------------------------------------------------------------------
     # Blob upload reservations (#718)
     # ------------------------------------------------------------------
 
@@ -618,8 +869,8 @@ class HiveStorage:
             if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
 
-    def get_memory_by_id(self, memory_id: str) -> Memory | None:
-        item = self._get_memory_meta(memory_id)
+    def get_memory_by_id(self, memory_id: str, *, consistent: bool = False) -> Memory | None:
+        item = self._get_memory_meta(memory_id, consistent=consistent)
         if item is None:
             return None
         memory = Memory.from_dynamo(item)
@@ -679,6 +930,10 @@ class HiveStorage:
             return False
         memory = Memory.from_dynamo(existing)
         self._delete_tag_items(memory)
+        self._write_inbox_items(
+            memory.model_copy(update={"tags": []}),
+            [{"PK": i["PK"], "SK": i["SK"]} for i in memory.to_dynamo_inbox_items()],
+        )
         self.table.delete_item(Key={"PK": f"MEMORY#{memory_id}", "SK": "META"})
         self._delete_blob_if_needed(memory)
         self._release_key_claim(memory.key, memory.memory_id)
@@ -1009,6 +1264,10 @@ class HiveStorage:
             )
             for memory in items:
                 self._delete_tag_items(memory)
+                self._write_inbox_items(
+                    memory.model_copy(update={"tags": []}),
+                    [{"PK": i["PK"], "SK": i["SK"]} for i in memory.to_dynamo_inbox_items()],
+                )
                 self.table.delete_item(Key={"PK": f"MEMORY#{memory.memory_id}", "SK": "META"})
                 self._delete_blob_if_needed(memory)
                 self._release_key_claim(memory.key, memory.memory_id)
@@ -2456,8 +2715,12 @@ class HiveStorage:
         owner = memory.owner_user_id or memory.owner_client_id or ""
         return self.blob_store.get(owner=owner, memory_id=memory.memory_id)
 
-    def _get_memory_meta(self, memory_id: str) -> dict[str, Any] | None:
-        resp = self.table.get_item(Key={"PK": f"MEMORY#{memory_id}", "SK": "META"})
+    def _get_memory_meta(
+        self, memory_id: str, *, consistent: bool = False
+    ) -> dict[str, Any] | None:
+        resp = self.table.get_item(
+            Key={"PK": f"MEMORY#{memory_id}", "SK": "META"}, ConsistentRead=consistent
+        )
         item: dict[str, Any] | None = resp.get("Item")  # type: ignore[assignment]
         return item
 

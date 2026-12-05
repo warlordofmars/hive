@@ -172,6 +172,103 @@ class TestCheckRateLimit:
         assert "30" in str(exc)
 
 
+def _day_counter(storage, client_id: str) -> int | None:
+    """Current value of today's per-day counter for ``client_id`` (None if unset)."""
+    from datetime import datetime, timezone
+
+    day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    item = storage.table.get_item(Key={"PK": f"RATELIMIT#{client_id}#day#{day_key}", "SK": "META"})
+    return int(item["Item"]["count"]) if "Item" in item else None
+
+
+class TestCountDailyFalse:
+    """``count_daily=False`` (long-poll ``inbox`` waits, #734) skips the day window."""
+
+    def test_skips_day_window(self):
+        with mock_aws():
+            _create_table()
+            from hive.rate_limiter import check_rate_limit
+            from hive.storage import HiveStorage
+
+            storage = HiveStorage(table_name="hive-unit-ratelimit", region="us-east-1")
+            with patch.dict(
+                os.environ, {"HIVE_RATE_LIMIT_RPM": "1000", "HIVE_RATE_LIMIT_RPD": "1"}
+            ):
+                for _ in range(5):
+                    check_rate_limit("waiter", storage, count_daily=False)
+            assert _day_counter(storage, "waiter") is None
+
+    def test_still_enforces_minute_window(self):
+        with mock_aws():
+            _create_table()
+            from hive.rate_limiter import RateLimitExceeded, check_rate_limit
+            from hive.storage import HiveStorage
+
+            storage = HiveStorage(table_name="hive-unit-ratelimit", region="us-east-1")
+            with patch.dict(
+                os.environ, {"HIVE_RATE_LIMIT_RPM": "2", "HIVE_RATE_LIMIT_RPD": "1000"}
+            ):
+                check_rate_limit("waiter", storage, count_daily=False)
+                check_rate_limit("waiter", storage, count_daily=False)
+                with pytest.raises(RateLimitExceeded):
+                    check_rate_limit("waiter", storage, count_daily=False)
+
+    def test_default_still_counts_daily(self):
+        with mock_aws():
+            _create_table()
+            from hive.rate_limiter import check_rate_limit
+            from hive.storage import HiveStorage
+
+            storage = HiveStorage(table_name="hive-unit-ratelimit", region="us-east-1")
+            with patch.dict(
+                os.environ, {"HIVE_RATE_LIMIT_RPM": "1000", "HIVE_RATE_LIMIT_RPD": "1000"}
+            ):
+                check_rate_limit("caller", storage)
+            assert _day_counter(storage, "caller") == 1
+
+
+class TestChargeDaily:
+    """``charge_daily`` counts one call against today's window without enforcing it."""
+
+    def test_increments_day_counter_without_raising(self):
+        with mock_aws():
+            _create_table()
+            from hive.rate_limiter import charge_daily
+            from hive.storage import HiveStorage
+
+            storage = HiveStorage(table_name="hive-unit-ratelimit", region="us-east-1")
+            with patch.dict(os.environ, {"HIVE_RATE_LIMIT_RPD": "1"}):
+                for _ in range(3):
+                    charge_daily("busy", storage)
+            assert _day_counter(storage, "busy") == 3
+
+    def test_next_checked_call_enforces_charged_budget(self):
+        with mock_aws():
+            _create_table()
+            from hive.rate_limiter import RateLimitExceeded, charge_daily, check_rate_limit
+            from hive.storage import HiveStorage
+
+            storage = HiveStorage(table_name="hive-unit-ratelimit", region="us-east-1")
+            with patch.dict(
+                os.environ, {"HIVE_RATE_LIMIT_RPM": "1000", "HIVE_RATE_LIMIT_RPD": "2"}
+            ):
+                charge_daily("busy", storage)
+                charge_daily("busy", storage)
+                with pytest.raises(RateLimitExceeded):
+                    check_rate_limit("busy", storage)
+
+    def test_exempt_client_not_charged(self):
+        with mock_aws():
+            _create_table()
+            from hive.rate_limiter import charge_daily
+            from hive.storage import HiveStorage
+
+            storage = HiveStorage(table_name="hive-unit-ratelimit", region="us-east-1")
+            with patch.dict(os.environ, {"HIVE_RATE_LIMIT_EXEMPT_CLIENTS": "exempt-client"}):
+                charge_daily("exempt-client", storage)
+            assert _day_counter(storage, "exempt-client") is None
+
+
 class TestMcpRateLimitIntegration:
     """Verify _auth() in server.py raises ToolError on rate limit exceeded."""
 

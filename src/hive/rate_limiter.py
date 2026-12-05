@@ -62,12 +62,16 @@ class RateLimitExceeded(Exception):
 # ---------------------------------------------------------------------------
 
 
-def check_rate_limit(client_id: str, storage: HiveStorage) -> None:
+def check_rate_limit(client_id: str, storage: HiveStorage, *, count_daily: bool = True) -> None:
     """Check and enforce per-client rate limits.
 
     Atomically increments DynamoDB counters for the current minute and day
     windows. Raises RateLimitExceeded (with retry_after seconds) if either
     limit is exceeded.
+
+    ``count_daily=False`` checks only the per-minute window — used by
+    long-poll ``inbox`` waits (#734), which throttle themselves by their own
+    wait and would otherwise exhaust the daily budget of a waiting agent.
 
     Does nothing for clients listed in HIVE_RATE_LIMIT_EXEMPT_CLIENTS.
     """
@@ -85,6 +89,9 @@ def check_rate_limit(client_id: str, storage: HiveStorage) -> None:
         retry_after = 60 - now.second
         raise RateLimitExceeded(retry_after=retry_after)
 
+    if not count_daily:
+        return
+
     # Per-day window — counter expires 2 days after the window key
     day_key = now.strftime("%Y-%m-%d")
     day_count = storage.increment_rate_limit_counter(
@@ -93,3 +100,17 @@ def check_rate_limit(client_id: str, storage: HiveStorage) -> None:
     if day_count > rpd:
         retry_after = 86400 - (now.hour * 3600 + now.minute * 60 + now.second)
         raise RateLimitExceeded(retry_after=retry_after)
+
+
+def charge_daily(client_id: str, storage: HiveStorage) -> None:
+    """Count one call against today's window without enforcing it.
+
+    Used after a long-poll ``inbox`` call that turned out to do real work
+    (returned mail, or returned before its wait ran out): only waits that
+    sat idle for the full time stay free of the daily budget (#734). The
+    next call enforces the limit as usual.
+    """
+    if client_id in _exempt_clients():
+        return
+    day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    storage.increment_rate_limit_counter(client_id, f"day#{day_key}", ttl_seconds=86400 * 2)

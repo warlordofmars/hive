@@ -31,6 +31,7 @@ hive/
 │       ├── blob_store.py      # S3 blob storage + presigned PUT/GET URLs
 │       ├── blob_transfer.py   # Direct-transfer checks (type sniff, sha256, TTL)
 │       ├── file_fetch.py      # SSRF-hardened file fetch for share_file
+│       ├── mail.py            # Agent mail: unread scan, read state, mail flag
 │       ├── auth/
 │       │   ├── oauth.py       # OAuth 2.1 authorization server
 │       │   ├── dcr.py         # Dynamic Client Registration (RFC 7591)
@@ -131,6 +132,13 @@ hive/
   memory
 - `share_file(key, file, tags[], ttl_seconds, pin)` — ChatGPT file input
   (`openai/fileParams`); Hive fetches the file server-side
+- `checkin(agent, inboxes[], status, listening, presence_s)` — declare
+  which agent this session is; binds the OAuth client for the mail flag
+- `inbox(agent, wait_s, thread, limit, peek)` — unread agent mail
+  (memories tagged `for:<agent>`), oldest first; long-polls up to `wait_s`
+- `agents()` — agents in the workspace with presence + unread counts
+- Mail flag (#734): once a client has checked in, other tool results carry
+  `_meta.hive.mail` plus one `[Hive mail] …` text line when mail is unread
 
 ## Auth
 
@@ -173,6 +181,15 @@ hive/
 - Blob upload reservations: `PK=BLOBUPLOAD#{key}`, `SK=META`
   (TTL enabled; one live reservation per key, held by the reserving
   workspace scope; consumed by `blob_commit`)
+- Agent mail (#734):
+  - Inbox index: `PK=INBOX#{workspace}#{for-tag}`,
+    `SK={created_at}#{memory_id}` (TTL = memory expiry or 90 days; written
+    by `put_memory` for every `for:*` tag, deleted when the tag is removed)
+  - Agent records: `PK=AGENTS#{workspace}`, `SK=AGENT#{name}` (inboxes,
+    per-inbox read floors + delivered sort keys, presence; TTL 30 days
+    after last seen)
+  - Client→agents binding: `PK=CLIENTAGENTS#{client_id}`, `SK=META`
+    (agent names for the mail flag; TTL 30 days)
 - GSIs:
   - `TagIndex` — `GSI2PK=TAG#{tag}`, `GSI2SK=memory_id` (for list_memories)
   - `ClientIdIndex` — `GSI3PK=CLIENT#{client_id}` (for client lookups)

@@ -30,7 +30,7 @@ GSIs:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Literal
 
@@ -54,6 +54,21 @@ def _new_id() -> str:
 # ---------------------------------------------------------------------------
 # Memory
 # ---------------------------------------------------------------------------
+
+
+# Agent mail (#734): a memory tagged ``for:<agent>`` is a message to that agent.
+INBOX_TAG_PREFIX = "for:"
+INBOX_ENTRY_DEFAULT_TTL_DAYS = 90
+# Workspace placeholder for unstamped (pre-migration) rows in mail keys.
+NO_WORKSPACE = "none"
+
+
+def _first_tag_value(tags: list[str], prefix: str) -> str | None:
+    """Value of the first ``prefix<value>`` tag (``from:mc-code`` → ``mc-code``)."""
+    for tag in tags:
+        if tag.startswith(prefix) and len(tag) > len(prefix):
+            return tag[len(prefix) :]
+    return None
 
 
 class Memory(BaseModel):
@@ -159,6 +174,52 @@ class Memory(BaseModel):
             )
         return items
 
+    def to_dynamo_inbox_items(self) -> list[dict[str, Any]]:
+        """Inbox index entries for agent mail (#734).
+
+        A memory tagged ``for:<agent>`` is a message to that agent. Each such
+        tag gets one ``INBOX#{workspace}#{tag}`` entry whose sort key starts
+        with the memory's ``created_at``, so "what's new since my cursor" is
+        a single ordered query. Re-writing the memory overwrites the same
+        entry (``created_at`` doesn't change), so updates never re-deliver.
+        The entry expires with the memory, or after 90 days.
+        """
+        inbox_tags = sorted(
+            {t for t in self.tags if t.startswith(INBOX_TAG_PREFIX) and t != INBOX_TAG_PREFIX}
+        )
+        if not inbox_tags:
+            return []
+        expires = self.expires_at or (
+            self.created_at + timedelta(days=INBOX_ENTRY_DEFAULT_TTL_DAYS)
+        )
+        workspace = self.workspace_id or NO_WORKSPACE
+        created = self.created_at.isoformat()
+        sender = _first_tag_value(self.tags, "from:")
+        thread = _first_tag_value(self.tags, "thread:")
+        msg_type = _first_tag_value(self.tags, "type:")
+        reply_to = _first_tag_value(self.tags, "reply-to:")
+        items: list[dict[str, Any]] = []
+        for tag in inbox_tags:
+            item: dict[str, Any] = {
+                "PK": f"INBOX#{workspace}#{tag}",
+                "SK": f"{created}#{self.memory_id}",
+                "memory_id": self.memory_id,
+                "key": self.key,
+                "inbox": tag,
+                "created_at": created,
+                "ttl": int(expires.timestamp()),
+            }
+            for name, value in (
+                ("from", sender),
+                ("thread", thread),
+                ("type", msg_type),
+                ("reply_to", reply_to),
+            ):
+                if value is not None:
+                    item[name] = value
+            items.append(item)
+        return items
+
     def to_dynamo_user_tag_items(self) -> list[dict[str, Any]]:
         """One USERTAG item per tag for strongly-consistent owner-scoped tag queries.
 
@@ -240,6 +301,64 @@ class Memory(BaseModel):
         detect concurrent-write conflicts.
         """
         return self.updated_at.isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Agent mail (#734) — an agent's inboxes, read cursor and presence
+# ---------------------------------------------------------------------------
+
+
+class AgentRecord(BaseModel):
+    """A named agent in a workspace: which inboxes it reads, what it has
+    read, and whether it is around to answer.
+
+    Stored at ``PK=AGENTS#{workspace}``, ``SK=AGENT#{name}`` so ``agents()``
+    lists a workspace with one query. Read state is kept per inbox:
+    ``floors[inbox]`` is an inbox sort key at or below which every entry has
+    been handled, and ``delivered`` holds the sort keys handled above a
+    floor (delivered out of order, e.g. by a thread-filtered read, or newer
+    than the floor's lag). ``read_version`` guards read-state writes so two
+    sessions sharing a name can't overwrite each other's progress.
+    """
+
+    workspace_id: str
+    name: str
+    inboxes: list[str]
+    floors: dict[str, str] = Field(default_factory=dict)
+    delivered: list[str] = Field(default_factory=list)
+    read_version: int = 0
+    status: str | None = None
+    listening: Literal["push", "polling", "none"] = "none"
+    presence_until: datetime | None = None
+    last_seen: datetime | None = None
+    created_at: datetime = Field(default_factory=_now_utc)
+    updated_at: datetime = Field(default_factory=_now_utc)
+
+    @classmethod
+    def from_dynamo(cls, item: dict[str, Any]) -> AgentRecord:
+        def _dt(name: str) -> datetime | None:
+            raw = item.get(name)
+            return datetime.fromisoformat(raw) if raw else None
+
+        return cls(
+            workspace_id=item["workspace_id"],
+            name=item["name"],
+            inboxes=list(item.get("inboxes", [])),
+            floors={str(k): str(v) for k, v in (item.get("floors") or {}).items()},
+            delivered=[str(d) for d in item.get("delivered", [])],
+            read_version=int(item.get("read_version", 0) or 0),
+            status=item.get("status"),
+            listening=item.get("listening", "none"),
+            presence_until=_dt("presence_until"),
+            last_seen=_dt("last_seen"),
+            created_at=_dt("created_at") or _now_utc(),
+            updated_at=_dt("updated_at") or _now_utc(),
+        )
+
+    @property
+    def is_live(self) -> bool:
+        """Checked in (or polling) and not past its presence expiry."""
+        return self.presence_until is not None and _now_utc() < self.presence_until
 
 
 # ---------------------------------------------------------------------------

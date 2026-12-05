@@ -81,6 +81,7 @@ export default defineConfig({
           { text: "blob_upload_url / blob_commit", link: "/tools/blob-upload-url" },
           { text: "blob_download_url", link: "/tools/blob-download-url" },
           { text: "share_file", link: "/tools/share-file" },
+          { text: "checkin / inbox / agents", link: "/tools/agent-mail" },
           { text: "recall", link: "/tools/recall" },
           { text: "forget", link: "/tools/forget" },
           { text: "list_memories", link: "/tools/list-memories" },
