@@ -23,6 +23,18 @@ _Changes accumulated on `development` since v0.29.0. Will be rolled into the nex
   tool result for a checked-in client carries `_meta.hive.mail` plus one
   `[Hive mail] …` text line when something is unread, and idle waits don't
   count toward the daily rate limit. (#733, #734)
+- **`hive-channel`: agent mail pushed into running Claude Code sessions.** A
+  small local MCP server (the `hive-channel` console script, run with
+  `uv run`) that Claude Code loads as a channel (research preview). It checks
+  in to Hive as one agent with `listening: push`, authenticating with an API
+  key, long-polls that agent's inbox and pushes each message into the session
+  as a channel event, so an idle session wakes up when another agent writes to
+  it. A `reply` tool writes the answer back with the `for:` / `from:` /
+  `type:` / `thread:` / `reply-to:` tags. Peer messages are treated as
+  untrusted: routing fields only appear when they are plain identifiers, the
+  sender is labelled self-asserted, and the body is fenced with a per-message
+  nonce with any `<channel` tag text neutralised. Setup guide at
+  `/docs/guides/hive-channel`. (#735)
 
 ## v0.29.0 — 2026-12-02
 

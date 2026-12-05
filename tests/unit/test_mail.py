@@ -576,3 +576,19 @@ class TestScanSkipsExpiredEntries:
         storage = _FakeStorage({"for:me": [expired, live, no_ttl]})
         scan = scan_unread(storage, _agent(floors={"for:me": "2000"}), now=NOW)
         assert [e["memory_id"] for e in scan.entries] == ["new", "plain"]
+
+
+class TestFullmatchRejectsTrailingNewline:
+    """``$`` accepts a trailing newline; the patterns use fullmatch (security review)."""
+
+    def test_thread_with_trailing_newline_dropped(self):
+        scan = UnreadScan(entries=[_entry(10, "a", thread="t1\n"), _entry(5, "b", thread="t2")])
+        assert scan.threads() == ["t2"]
+
+    def test_agent_name_with_internal_newline_rejected(self):
+        with pytest.raises(MailError):
+            validate_agent_name("mc-code\nx")
+
+    def test_inbox_tag_with_internal_newline_rejected(self):
+        with pytest.raises(MailError):
+            validate_inboxes("me", ["for:me\nx"])
