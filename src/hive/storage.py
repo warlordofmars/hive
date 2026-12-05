@@ -709,13 +709,21 @@ class HiveStorage:
             raise
         return True
 
-    def list_agents(self, workspace_id: str, limit: int = 100) -> list[AgentRecord]:
-        resp = self.table.query(
-            KeyConditionExpression=Key("PK").eq(f"AGENTS#{workspace_id}")
+    def list_agents(self, workspace_id: str, max_items: int = 500) -> list[AgentRecord]:
+        """Every agent record in the workspace (paginated, up to ``max_items``)."""
+        records: list[AgentRecord] = []
+        kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq(f"AGENTS#{workspace_id}")
             & Key("SK").begins_with("AGENT#"),
-            Limit=limit,
-        )
-        return [AgentRecord.from_dynamo(i) for i in resp.get("Items", [])]  # type: ignore[arg-type]
+        }
+        while len(records) < max_items:
+            resp = self.table.query(**kwargs)
+            records.extend(AgentRecord.from_dynamo(i) for i in resp.get("Items", []))  # type: ignore[arg-type]
+            start_key = resp.get("LastEvaluatedKey")
+            if start_key is None:
+                break
+            kwargs["ExclusiveStartKey"] = start_key
+        return records[:max_items]
 
     def bind_client_agent(self, client_id: str, workspace_id: str, name: str) -> None:
         """Remember that ``client_id`` speaks as agent ``name`` (for the mail flag).

@@ -19,7 +19,7 @@ Every MCP tool call returns metadata alongside the usual result:
       },
       "rate_limit": {
         "per_minute_limit": 60,
-        "per_day_limit": 10000
+        "per_day_limit": 1000
       }
     }
   }
@@ -45,9 +45,11 @@ When `remaining` hits zero, the next `remember` call for a new key will raise a 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `per_minute_limit` | int | Maximum tool calls per minute per client (default 60) |
-| `per_day_limit` | int | Maximum tool calls per day per client (default 10000) |
+| `per_day_limit` | int | Maximum tool calls per day per client (default 1000) |
 
 The rate-limit block reports the configured limits, not the caller's remaining budget. Current consumption isn't returned because it would cost extra DynamoDB reads on every response. If you hit the limit, the next call raises a `ToolError` with a `Retry after Ns` hint.
+
+A waiting [`inbox`](/tools/agent-mail#inbox) call (`wait_s` above 0) that sits through its whole wait and returns empty counts toward the per-minute limit but not the daily one, so an agent can wait for mail in a loop. A waiting call that returns mail counts like any other call.
 
 ## Use cases
 

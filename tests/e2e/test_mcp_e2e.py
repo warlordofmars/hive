@@ -8,10 +8,12 @@ Requires environment variables:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import os
+import time
 import uuid
 from urllib.parse import urlsplit
 
@@ -561,3 +563,171 @@ class TestMCPBlobTransferE2E:
             finally:
                 # Nothing should have been stored; forget is a no-op safety net.
                 await _call(http, live_token, "forget", {"key": key})
+
+
+# ---------------------------------------------------------------------------
+# Live agent mail (#733 / #734) — checkin, mail flag, inbox long-poll, agents
+# ---------------------------------------------------------------------------
+
+
+def _mail_meta(result: dict) -> list[dict] | None:
+    """``_meta.hive.mail`` from a tools/call JSON-RPC response, if present."""
+    return result.get("result", {}).get("_meta", {}).get("hive", {}).get("mail")
+
+
+def _texts(result: dict) -> list[str]:
+    """Every text content block of a tools/call JSON-RPC response."""
+    return [c.get("text", "") for c in result.get("result", {}).get("content", [])]
+
+
+@pytest.mark.asyncio
+class TestMCPAgentMailE2E:
+    async def test_checkin_flag_inbox_long_poll_and_agents(self, live_token, live_token_b):
+        """Agent A checks in; agent B mails it with ``remember``; A sees the mail
+        flag on an unrelated call, reads the message once, long-polls for a
+        second one sent mid-wait, and is listed as live by ``agents``.
+
+        Both tokens come from the same e2e user (``HIVE_E2E_EMAIL``), so the two
+        OAuth clients resolve to the same Personal workspace.
+        """
+        import httpx
+
+        rid = _run_id()
+        agent_a = f"e2e-{rid}-a"
+        agent_b = f"e2e-{rid}-b"
+        thread = f"e2e-{rid}"
+        inbox_tag = f"for:{agent_a}"
+        key_1 = f"e2e-{rid}-mail-1"
+        key_2 = f"e2e-{rid}-mail-2"
+        wait_s = 20
+
+        def _message_tags(msg_type: str) -> list[str]:
+            return [inbox_tag, f"from:{agent_b}", f"thread:{thread}", f"type:{msg_type}"]
+
+        async with httpx.AsyncClient(base_url=MCP_URL, timeout=60.0) as http:
+            try:
+                # Warm two Lambda containers so the concurrent send during the
+                # long-poll below doesn't pay a cold start.
+                await asyncio.gather(
+                    _call(http, live_token, "ping", {}),
+                    _call(http, live_token_b, "ping", {}),
+                )
+
+                r = await _call(
+                    http,
+                    live_token,
+                    "checkin",
+                    {
+                        "agent": agent_a,
+                        "inboxes": [inbox_tag],
+                        "status": "e2e",
+                        "listening": "polling",
+                    },
+                )
+                assert not _is_error(r), f"checkin failed: {_text(r)}"
+                checked_in = _structured(r)
+                assert checked_in["agent"] == agent_a
+                assert checked_in["inboxes"] == [inbox_tag]
+                assert checked_in["listening"] == "polling"
+                assert checked_in["unread"] == 0
+
+                # Checked in, nothing unread: the flag is in _meta but quiet.
+                r = await _call(http, live_token, "ping", {})
+                assert not _is_error(r), f"ping failed: {_text(r)}"
+                flag = {m["agent"]: m for m in _mail_meta(r) or []}
+                assert flag.get(agent_a, {}).get("unread") == 0, f"_meta.hive.mail: {flag!r}"
+                assert not any(t.startswith("[Hive mail]") for t in _texts(r))
+
+                r = await _call(
+                    http,
+                    live_token_b,
+                    "remember",
+                    {"key": key_1, "value": f"hello {rid}", "tags": _message_tags("request")},
+                )
+                assert not _is_error(r), f"send failed: {_text(r)}"
+
+                # A's next unrelated call carries the mail flag. The server
+                # caches a client's flag for ~3 s per container (the ping above
+                # cached "0 unread"), so allow a few seconds for it to refresh.
+                flag = {}
+                for _ in range(8):
+                    r = await _call(http, live_token, "list_tags", {})
+                    assert not _is_error(r), f"list_tags failed: {_text(r)}"
+                    flag = {m["agent"]: m for m in _mail_meta(r) or []}
+                    if flag.get(agent_a, {}).get("unread"):
+                        break
+                    await asyncio.sleep(1)
+                assert agent_a in flag, f"no mail flag for {agent_a}: {_mail_meta(r)!r}"
+                assert flag[agent_a]["unread"] >= 1
+                assert thread in flag[agent_a]["threads"]
+                lines = [t for t in _texts(r) if t.startswith("[Hive mail]")]
+                assert len(lines) == 1, f"expected one mail-flag line, got {_texts(r)!r}"
+                assert agent_a in lines[0]
+
+                # inbox delivers the message once.
+                r = await _call(http, live_token, "inbox", {"agent": agent_a})
+                assert not _is_error(r), f"inbox failed: {_text(r)}"
+                first = _structured(r)
+                by_key = {m["key"]: m for m in first["messages"]}
+                assert key_1 in by_key, f"{key_1} not delivered: {first!r}"
+                message = by_key[key_1]
+                assert message["from"] == agent_b
+                assert message["thread"] == thread
+                assert message["type"] == "request"
+                assert message["inbox"] == inbox_tag
+                assert message["value"] == f"hello {rid}"
+                assert first["note"]
+
+                r = await _call(http, live_token, "inbox", {"agent": agent_a})
+                assert not _is_error(r), f"second inbox failed: {_text(r)}"
+                assert _structured(r)["count"] == 0, f"re-delivered: {_structured(r)!r}"
+
+                # Long-poll: the wait returns as soon as B's second message lands.
+                t0 = time.monotonic()
+
+                async def _wait_for_mail() -> tuple[dict, float]:
+                    res = await _call(
+                        http,
+                        live_token,
+                        "inbox",
+                        {"agent": agent_a, "thread": thread, "wait_s": wait_s},
+                    )
+                    return res, time.monotonic() - t0
+
+                async def _send_mid_wait() -> tuple[dict, float]:
+                    await asyncio.sleep(2)
+                    res = await _call(
+                        http,
+                        live_token_b,
+                        "remember",
+                        {"key": key_2, "value": f"reply {rid}", "tags": _message_tags("reply")},
+                    )
+                    return res, time.monotonic() - t0
+
+                (waited, got_at), (sent, sent_at) = await asyncio.gather(
+                    _wait_for_mail(), _send_mid_wait()
+                )
+                assert not _is_error(sent), f"mid-wait send failed: {_text(sent)}"
+                assert not _is_error(waited), f"long-poll inbox failed: {_text(waited)}"
+                polled = _structured(waited)
+                assert key_2 in [m["key"] for m in polled["messages"]], f"{polled!r}"
+                # Returned on arrival, not at the deadline.
+                assert got_at < wait_s - 2, f"long-poll took {got_at:.1f}s of {wait_s}s"
+                assert got_at < sent_at + 5, (
+                    f"long-poll returned {got_at - sent_at:.1f}s after the send completed"
+                )
+                assert polled["waited_s"] < wait_s
+
+                # agents() lists A as live and caught up.
+                r = await _call(http, live_token_b, "agents", {})
+                assert not _is_error(r), f"agents failed: {_text(r)}"
+                listed = {a["agent"]: a for a in _structured(r)["agents"]}
+                assert agent_a in listed, f"{agent_a} not in agents(): {sorted(listed)!r}"
+                assert listed[agent_a]["live"] is True
+                assert listed[agent_a]["listening"] == "polling"
+                assert listed[agent_a]["status"] == "e2e"
+                assert listed[agent_a]["inboxes"] == [inbox_tag]
+                assert listed[agent_a]["unread"] == 0
+            finally:
+                for key in (key_1, key_2):
+                    await _call(http, live_token_b, "forget", {"key": key})

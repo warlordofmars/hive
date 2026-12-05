@@ -1986,11 +1986,15 @@ async def inbox(
         _commit_read_state(storage, record, scan, handled, now)
         _MAIL_FLAG_CACHE.pop(client_id, None)
     keep_push = record.listening == "push" and record.is_live
+    # Polling extends presence but never shortens a longer check-in.
+    polling_until = now + timedelta(seconds=wait_s) + POLLING_GRACE
+    if record.presence_until is not None and record.presence_until > polling_until:
+        polling_until = record.presence_until
     storage.touch_agent_presence(
         workspace_id,
         name,
         listening=None if keep_push else "polling",
-        presence_until=now + timedelta(seconds=wait_s) + POLLING_GRACE,
+        presence_until=polling_until,
         now=now,
     )
     if wait_s > 0 and (messages or waited < wait_s * 0.8):

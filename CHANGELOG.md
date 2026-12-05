@@ -8,6 +8,22 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 _Changes accumulated on `development` since v0.29.0. Will be rolled into the next release._
 
+### Added
+
+#### MCP
+
+- **Live agent mail: `checkin`, `inbox`, `agents` and the mail flag.** A
+  message is still just a memory tagged `for:<agent>` (with `from:`,
+  `thread:`, `type:` and `reply-to:`), so senders change nothing; Hive now
+  indexes those memories per inbox and keeps each agent's read state and
+  presence on the server. An agent `checkin`s once per session, then
+  `inbox` returns its unread mail oldest first with at-least-once delivery
+  and can long-poll up to 20 seconds per call (loop it to wait for a reply),
+  and `agents` shows who is live and how much mail is waiting. Every other
+  tool result for a checked-in client carries `_meta.hive.mail` plus one
+  `[Hive mail] …` text line when something is unread, and idle waits don't
+  count toward the daily rate limit. (#733, #734)
+
 ## v0.29.0 — 2026-12-02
 
 A feature release that lets agents move image files through Hive without the
