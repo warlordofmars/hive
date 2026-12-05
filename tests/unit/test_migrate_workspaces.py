@@ -428,12 +428,28 @@ class TestClientMigration:
 
 
 class TestTokenRevocation:
-    def test_revokes_every_token(self, storage):
+    def test_revokes_pre_workspace_tokens(self, storage):
         _seed_user(storage)
         token = _seed_token(storage)
         stats = run(storage=storage)
         assert stats.tokens_revoked >= 1
         assert storage.get_token(token.jti).revoked is True
+
+    def test_rerun_keeps_tokens_that_carry_the_workspace_claim(self, storage):
+        """#730 — CI runs the migration on every deploy; current sessions survive."""
+        _seed_user(storage)
+        legacy = _seed_token(storage)
+        current = _seed_token(storage)
+        current.workspace_id = "personal-u1"
+        current.workspace_role = "owner"
+        storage.put_token(current)
+        stats = run(storage=storage)
+        assert stats.tokens_revoked == 1
+        assert storage.get_token(legacy.jti).revoked is True
+        assert storage.get_token(current.jti).revoked is False
+        # A second deploy revokes nothing.
+        assert run(storage=storage).tokens_revoked == 0
+        assert storage.get_token(current.jti).revoked is False
 
 
 class TestDryRun:

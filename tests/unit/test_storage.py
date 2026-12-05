@@ -3496,6 +3496,30 @@ class TestRevokeAllTokens:
     def test_revoke_all_tokens_handles_empty_table(self, storage):
         assert storage.revoke_all_tokens() == 0
 
+    def test_revoke_pre_workspace_tokens_skips_claim_bearing_and_revoked(self, storage):
+        legacy = self._issue_token(storage)
+        already = self._issue_token(storage)
+        storage.revoke_token(already.jti)
+        current = self._issue_token(storage)
+        current.workspace_id = "ws-1"
+        storage.put_token(current)
+        assert storage.revoke_pre_workspace_tokens() == 1
+        assert storage.get_token(legacy.jti).revoked is True
+        assert storage.get_token(current.jti).revoked is False
+        assert storage.revoke_pre_workspace_tokens() == 0
+
+    def test_revoke_pre_workspace_tokens_paginates(self, storage):
+        from unittest.mock import patch
+
+        page1 = {"Items": [{"jti": "t1"}], "LastEvaluatedKey": {"PK": "TOKEN#t1", "SK": "META"}}
+        page2 = {"Items": [{"jti": "t2"}]}
+        with (
+            patch.object(storage.table, "scan", side_effect=[page1, page2]),
+            patch.object(storage.table, "update_item") as upd,
+        ):
+            assert storage.revoke_pre_workspace_tokens() == 2
+        assert upd.call_count == 2
+
     def test_revoke_all_tokens_paginates(self, storage):
         from unittest.mock import patch
 

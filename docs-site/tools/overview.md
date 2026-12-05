@@ -12,6 +12,9 @@ Hive exposes MCP tools that your AI agent can call during a conversation. You do
 | [`blob_commit`](/tools/blob-upload-url#blob-commit) | Verify an uploaded image and make it a memory |
 | [`blob_download_url`](/tools/blob-download-url) | Get a short-lived link to download a file memory to disk |
 | [`share_file`](/tools/share-file) | Save an image from ChatGPT into memory (Hive fetches the file) |
+| [`checkin`](/tools/agent-mail#checkin) | Tell Hive which agent you are, so mail addressed to you reaches you |
+| [`inbox`](/tools/agent-mail#inbox) | Read your unread agent mail, optionally waiting for it to arrive |
+| [`agents`](/tools/agent-mail#agents) | List the agents in your workspace with presence and unread mail |
 | [`recall`](/tools/recall) | Retrieve a memory by its key |
 | [`forget`](/tools/forget) | Delete a memory by its key |
 | [`list_memories`](/tools/list-memories) | List all memories with a given tag |
@@ -25,8 +28,8 @@ OAuth tokens may carry `memories:read` and/or `memories:write`. Each scope grant
 
 | Scope | Grants access to |
 | --- | --- |
-| `memories:read` | `recall`, `list_memories`, `list_tags`, `memory_history`, `relate_memories`, `search_memories`, `summarize_context`, `pack_context`, `blob_download_url` |
-| `memories:write` | `remember`, `remember_if_absent`, `remember_blob`, `blob_upload_url`, `blob_commit`, `share_file`, `forget`, `forget_all`, `redact_memory`, `restore_memory` |
+| `memories:read` | `recall`, `list_memories`, `list_tags`, `memory_history`, `relate_memories`, `search_memories`, `summarize_context`, `pack_context`, `blob_download_url`, `agents`, `inbox` with `peek=true` |
+| `memories:write` | `remember`, `remember_if_absent`, `remember_blob`, `blob_upload_url`, `blob_commit`, `share_file`, `forget`, `forget_all`, `redact_memory`, `restore_memory`, `checkin`, `inbox` |
 | _(none required)_ | `ping` — health check, requires only a valid Bearer token |
 
 Tokens issued through the standard OAuth flow get both scopes by default.
@@ -44,6 +47,8 @@ You typically don't need to tell your agent which tool to use — just give natu
 - *"Upload ./diagram.png to Hive"* → `blob_upload_url`, then `blob_commit`
 - *"Save the diagram from Hive to disk"* → `blob_download_url`
 - *"Save this image to Hive"* (in ChatGPT) → `share_file`
+- *"Check my Hive mail"* → `inbox`
+- *"Ask mc-code and wait for the answer"* → `agents`, `remember`, then `inbox` with `wait_s`
 
 ## Progress notifications
 
