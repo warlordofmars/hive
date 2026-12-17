@@ -77,7 +77,7 @@ function SignupCta({ location, onClick }) {
     <Button
       size="lg"
       onClick={() => onClick(location)}
-      className="rounded-full bg-white text-navy font-extrabold text-lg px-8 py-4 gap-3 transition-transform hover:-translate-y-0.5 hover:scale-[1.02] focus-visible:ring-offset-2"
+      className="max-w-full whitespace-normal rounded-full bg-white text-navy font-extrabold text-base sm:text-lg px-6 sm:px-8 py-4 gap-3 transition-transform hover:-translate-y-0.5 hover:scale-[1.02] focus-visible:ring-offset-2"
       style={{
         boxShadow:
           "0 0 0 3px var(--amber), 0 10px 50px color-mix(in srgb, var(--amber) 45%, transparent)",
