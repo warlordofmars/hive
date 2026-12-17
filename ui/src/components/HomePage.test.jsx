@@ -1,94 +1,174 @@
 // Copyright (c) 2026 John Carter. All rights reserved.
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
-import { BrainCircuit, Plug, ShieldCheck, Users } from "lucide-react";
-import HomePage from "./HomePage.jsx";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 
-// Wrap in MemoryRouter so useNavigate works in tests
-function renderInRouter(ui) {
-  return render(<MemoryRouter>{ui}</MemoryRouter>);
+vi.mock("@/analytics.js", () => ({ trackEvent: vi.fn(), trackPageView: vi.fn() }));
+
+import { trackEvent } from "@/analytics.js";
+import HomePage, { HOOK_POSTER_SRC, HOOK_VIDEO_SRC, prefersReducedMotion } from "./HomePage.jsx";
+
+function renderHome() {
+  return render(
+    <MemoryRouter initialEntries={["/"]}>
+      <Routes>
+        <Route path="/" element={<HomePage />} />
+        <Route path="/app" element={<div>App page</div>} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+
+function stubReducedMotion(matches) {
+  vi.stubGlobal("matchMedia", (query) => ({
+    matches: query.includes("reduced-motion") ? matches : false,
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+  }));
 }
 
 describe("HomePage", () => {
-  let navigated;
+  let playSpy;
+  let pauseSpy;
 
   beforeEach(() => {
-    navigated = null;
-    // Spy on useNavigate — react-router MemoryRouter records pushes via navigate()
-    // We check DOM changes instead since MemoryRouter handles navigation internally.
+    playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockImplementation(() => Promise.resolve());
+    pauseSpy = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
   });
 
-  it("renders the hero heading", async () => {
-    await act(async () => renderInRouter(<HomePage />));
-    expect(screen.getAllByText(/Persistent memory/).length).toBeGreaterThan(0);
+  it("renders the hook headline and lede", async () => {
+    await act(async () => renderHome());
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+      "Your agents forget. Hive remembers.",
+    );
+    expect(screen.getByText(/For developers running AI agents/)).toBeTruthy();
+    expect(screen.getByText(/Shared, persistent memory for every agent you run/)).toBeTruthy();
   });
 
-  it("renders the tagline", async () => {
-    await act(async () => renderInRouter(<HomePage />));
-    expect(screen.getAllByText(/Model Context Protocol/).length).toBeGreaterThan(0);
+  it("renders the MCP client chips", async () => {
+    await act(async () => renderHome());
+    for (const c of ["Claude Code", "Claude Desktop", "Cursor", "ChatGPT", "Continue", "Any MCP client"]) {
+      expect(screen.getByText(c, { selector: "li" })).toBeTruthy();
+    }
   });
 
-  it("renders all feature cards", async () => {
-    await act(async () => renderInRouter(<HomePage />));
-    expect(screen.getByText(/Persistent memory across sessions/)).toBeTruthy();
-    expect(screen.getByText(/Works with any MCP client/)).toBeTruthy();
-    expect(screen.getByText(/Share memory across your team/)).toBeTruthy();
-    expect(screen.getByText(/Your data, scoped to you/)).toBeTruthy();
+  it("renders all feature cards including agent messaging", async () => {
+    await act(async () => renderHome());
+    expect(screen.getByText("Memory that survives the session")).toBeTruthy();
+    expect(screen.getByText("One Hive, many agents")).toBeTruthy();
+    expect(screen.getByText("Agents that talk to each other")).toBeTruthy();
+    expect(screen.getByText("reviewer › inbox")).toBeTruthy();
   });
 
-  it("renders all how-it-works steps", async () => {
-    await act(async () => renderInRouter(<HomePage />));
-    expect(screen.getByText(/Sign in with Google/)).toBeTruthy();
-    expect(screen.getByText(/Connect your MCP client/)).toBeTruthy();
-    expect(screen.getByText(/Start remembering/)).toBeTruthy();
+  it("renders the three numbered steps", async () => {
+    await act(async () => renderHome());
+    expect(screen.getByText("Sign in with Google")).toBeTruthy();
+    expect(screen.getByText("Connect your MCP client")).toBeTruthy();
+    expect(screen.getByText('Say "remember"')).toBeTruthy();
+    expect(screen.getByText("3")).toBeTruthy();
   });
 
-  it("renders the logo and wordmark in the nav header", async () => {
-    const { container } = await act(async () => renderInRouter(<HomePage />));
-    const logo = container.querySelector('img[alt="Hive"]');
-    expect(logo).toBeTruthy();
-    expect(logo.getAttribute("src")).toBe("/logo.svg");
-    // "Hive" wordmark text appears alongside logo
-    expect(screen.getAllByText("Hive").length).toBeGreaterThanOrEqual(1);
-  });
-
-  it("renders the nav Sign in button", async () => {
-    await act(async () => renderInRouter(<HomePage />));
+  it("renders the logo, nav Sign in and footer from PageLayout", async () => {
+    const { container } = await act(async () => renderHome());
+    expect(container.querySelector('img[alt="Hive"]').getAttribute("src")).toBe("/logo.svg");
     expect(screen.getByText("Sign in")).toBeTruthy();
-  });
-
-  it("renders multiple Get started free CTA buttons", async () => {
-    await act(async () => renderInRouter(<HomePage />));
-    const ctaButtons = screen.getAllByText(/Get started free/);
-    expect(ctaButtons.length).toBeGreaterThanOrEqual(2);
-  });
-
-  it("renders the footer", async () => {
-    await act(async () => renderInRouter(<HomePage />));
     expect(screen.getByText(/© 2026 Hive/)).toBeTruthy();
   });
 
-  it("CTA buttons and Sign in button are clickable", async () => {
-    await act(async () => renderInRouter(<HomePage />));
-    // Buttons are present and clickable — they call navigate("/app") internally
-    expect(screen.getByText("Sign in")).toBeTruthy();
-    fireEvent.click(screen.getByText("Sign in"));
-    const ctaButtons = screen.getAllByText(/Get started free/);
-    expect(ctaButtons.length).toBeGreaterThan(0);
-    ctaButtons.forEach((btn) => fireEvent.click(btn));
+  it("renders two Google signup CTAs", async () => {
+    await act(async () => renderHome());
+    expect(screen.getAllByText("Sign up free with Google")).toHaveLength(2);
+    expect(screen.getAllByTestId("google-mark")).toHaveLength(2);
   });
 
-  it("renders Lucide icons for feature cards", async () => {
-    const { container } = await act(async () => renderInRouter(<HomePage />));
-    // lucide-react renders SVGs with data-testid based on icon name
-    expect(container.querySelector("svg")).toBeTruthy();
-    const svgs = container.querySelectorAll("svg");
-    // 4 feature icons
-    expect(svgs.length).toBeGreaterThanOrEqual(4);
+  it("hero CTA tracks the click and navigates to /app", async () => {
+    await act(async () => renderHome());
+    fireEvent.click(screen.getAllByText("Sign up free with Google")[0]);
+    expect(trackEvent).toHaveBeenCalledWith("cta_click", { cta_location: "hero" });
+    expect(screen.getByText("App page")).toBeTruthy();
+  });
+
+  it("final CTA tracks its own location", async () => {
+    await act(async () => renderHome());
+    fireEvent.click(screen.getAllByText("Sign up free with Google")[1]);
+    expect(trackEvent).toHaveBeenCalledWith("cta_click", { cta_location: "final" });
+  });
+
+  it("autoplays the hook video muted, looped and inline", async () => {
+    const { container } = await act(async () => renderHome());
+    const video = container.querySelector("video");
+    expect(video.getAttribute("src")).toBe(HOOK_VIDEO_SRC);
+    expect(video.getAttribute("poster")).toBe(HOOK_POSTER_SRC);
+    expect(video.autoplay).toBe(true);
+    expect(video.muted).toBe(true);
+    expect(video.loop).toBe(true);
+    expect(video.hasAttribute("playsinline")).toBe(true);
+    expect(video.controls).toBe(false);
+    expect(pauseSpy).not.toHaveBeenCalled();
+  });
+
+  it("sound toggle unmutes, restarts and tracks, then mutes again", async () => {
+    const { container } = await act(async () => renderHome());
+    const video = container.querySelector("video");
+    const button = screen.getByRole("button", { name: /Sound on/ });
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+
+    video.currentTime = 12;
+    await act(async () => fireEvent.click(button));
+    expect(video.muted).toBe(false);
+    expect(video.currentTime).toBe(0);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(trackEvent).toHaveBeenCalledWith("hook_video_sound_on");
+    const offButton = screen.getByRole("button", { name: /Sound off/ });
+    expect(offButton.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => fireEvent.click(offButton));
+    expect(video.muted).toBe(true);
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /Sound on/ })).toBeTruthy();
+  });
+
+  it("swallows a rejected play() when the browser blocks audio", async () => {
+    playSpy.mockImplementation(() => Promise.reject(new Error("NotAllowedError")));
+    const { container } = await act(async () => renderHome());
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Sound on/ })));
+    expect(container.querySelector("video").muted).toBe(false);
+  });
+
+  it("respects prefers-reduced-motion: no autoplay, native controls, no sound toggle", async () => {
+    stubReducedMotion(true);
+    const { container } = await act(async () => renderHome());
+    const video = container.querySelector("video");
+    expect(video.autoplay).toBe(false);
+    expect(video.controls).toBe(true);
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /Sound on/ })).toBeNull();
+  });
+});
+
+describe("prefersReducedMotion", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is false when matchMedia is unavailable", () => {
+    vi.stubGlobal("matchMedia", undefined);
+    expect(prefersReducedMotion()).toBe(false);
+  });
+
+  it("reflects the media query result", () => {
+    stubReducedMotion(true);
+    expect(prefersReducedMotion()).toBe(true);
+    stubReducedMotion(false);
+    expect(prefersReducedMotion()).toBe(false);
   });
 });

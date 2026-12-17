@@ -8,6 +8,10 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 _Changes accumulated on `development` since v0.31.0. Will be rolled into the next release._
 
+### Changed
+
+- **New marketing homepage** — the landing page now leads with a "Your agents forget. Hive remembers." hook, a 30-second promo video, Google signup CTAs, and feature cards that cover agent messaging alongside shared memory (#764).
+
 ## v0.31.0 — 2026-12-05
 
 A feature release that pushes agent mail into running Claude Code sessions,
