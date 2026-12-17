@@ -139,6 +139,24 @@ describe("HomePage", () => {
     expect(screen.getByRole("button", { name: /Sound on/ })).toBeTruthy();
   });
 
+  it("pause button stops the looping video and play resumes it", async () => {
+    const { container } = await act(async () => renderHome());
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause video" })));
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Play video" })));
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy();
+    expect(container.querySelector("video")).toBeTruthy();
+  });
+
+  it("swallows a rejected play() when resuming is blocked", async () => {
+    playSpy.mockImplementation(() => Promise.reject(new Error("NotAllowedError")));
+    await act(async () => renderHome());
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause video" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Play video" })));
+    expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy();
+  });
+
   it("swallows a rejected play() when the browser blocks audio", async () => {
     playSpy.mockImplementation(() => Promise.reject(new Error("NotAllowedError")));
     const { container } = await act(async () => renderHome());
@@ -154,6 +172,7 @@ describe("HomePage", () => {
     expect(video.controls).toBe(true);
     expect(pauseSpy).toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /Sound on/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pause video" })).toBeNull();
   });
 });
 

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 John Carter. All rights reserved.
 import React, { useEffect, useRef, useState } from "react";
-import { BrainCircuit, MessagesSquare, Users, Volume2, VolumeX } from "lucide-react";
+import { BrainCircuit, MessagesSquare, Pause, Play, Users, Volume2, VolumeX } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import PageLayout from "@/components/PageLayout";
@@ -54,6 +54,10 @@ const STEPS = [
 const HONEYCOMB =
   "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='56' height='97' viewBox='0 0 56 97'%3E%3Cpath d='M28 0l28 16v32L28 64 0 48V16zM28 64v33' fill='none' stroke='%238ca0ff' stroke-opacity='.07'/%3E%3C/svg%3E\")";
 
+// --success darkened toward --text in light mode (and lightened in dark mode) so the
+// small mono reply text clears WCAG AA 4.5:1 in both themes.
+const REPLY_COLOR = "color-mix(in srgb, var(--success) 70%, var(--text))";
+
 const AMBER_GLOW = "color-mix(in srgb, var(--amber) 18%, transparent)";
 
 // Multi-colour Google "G" — a brand mark, not a UI icon, so it can't come from Lucide.
@@ -93,6 +97,7 @@ function HookVideo() {
   const videoRef = useRef(null);
   const [soundOn, setSoundOn] = useState(false);
   const [reducedMotion] = useState(prefersReducedMotion);
+  const [paused, setPaused] = useState(false);
 
   useEffect(() => {
     if (reducedMotion) videoRef.current?.pause();
@@ -109,6 +114,17 @@ function HookVideo() {
       video.currentTime = 0;
       Promise.resolve(video.play()).catch(() => {});
     }
+  }
+
+  // WCAG 2.2.2: autoplaying, looping motion needs a way to pause it.
+  function togglePlayback() {
+    const video = videoRef.current;
+    if (paused) {
+      Promise.resolve(video.play()).catch(() => {});
+    } else {
+      video.pause();
+    }
+    setPaused(!paused);
   }
 
   return (
@@ -133,15 +149,25 @@ function HookVideo() {
         aria-label="30-second Hive promo video"
       />
       {!reducedMotion && (
-        <Button
-          variant="outline"
-          onClick={toggleSound}
-          aria-pressed={soundOn}
-          className="absolute right-3.5 bottom-3.5 min-h-11 rounded-full bg-navy/80 px-4 text-sm font-semibold"
-        >
-          {soundOn ? <VolumeX size={16} /> : <Volume2 size={16} />}
-          {soundOn ? "Sound off" : "Sound on"}
-        </Button>
+        <div className="absolute right-3.5 bottom-3.5 flex gap-2">
+          <Button
+            variant="outline"
+            onClick={togglePlayback}
+            aria-label={paused ? "Play video" : "Pause video"}
+            className="min-h-11 min-w-11 rounded-full bg-navy/80 px-3"
+          >
+            {paused ? <Play size={16} /> : <Pause size={16} />}
+          </Button>
+          <Button
+            variant="outline"
+            onClick={toggleSound}
+            aria-pressed={soundOn}
+            className="min-h-11 rounded-full bg-navy/80 px-4 text-sm font-semibold"
+          >
+            {soundOn ? <VolumeX size={16} /> : <Volume2 size={16} />}
+            {soundOn ? "Sound off" : "Sound on"}
+          </Button>
+        </div>
       )}
     </div>
   );
@@ -227,7 +253,7 @@ export default function HomePage() {
                 <p className="text-[var(--text-muted)] text-base leading-relaxed">{f.body}</p>
                 <div className="mt-4 rounded-[10px] border border-[var(--border)] bg-[var(--bg)] px-3.5 py-3 font-mono text-[13.5px] leading-relaxed">
                   <div>{f.prompt}</div>
-                  <div className="text-[var(--success)]">{f.reply}</div>
+                  <div style={{ color: REPLY_COLOR }}>{f.reply}</div>
                 </div>
               </div>
             ))}
