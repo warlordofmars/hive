@@ -6,11 +6,25 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 ## [Unreleased]
 
-_Changes accumulated on `development` since v0.31.0. Will be rolled into the next release._
+_Changes accumulated on `development` since v0.32.0. Will be rolled into the next release._
+
+## v0.32.0 — 2026-12-17
+
+A marketing release that rebuilds the homepage around a single goal: getting
+developers who run AI agents to sign up free with Google.
 
 ### Changed
 
-- **New marketing homepage** — the landing page now leads with a "Your agents forget. Hive remembers." hook, a 30-second promo video, Google signup CTAs, and feature cards that cover agent messaging alongside shared memory (#764).
+#### Marketing site
+
+- **New homepage built around a signup hook.** The landing page now leads with
+  "Your agents forget. Hive remembers.", a 30-second promo video, and two
+  "Sign up free with Google" calls to action that go straight to `/app`. Feature
+  cards now cover agent messaging (check-in, inbox, agents) alongside shared,
+  persistent memory, followed by MCP client chips and a three-step setup
+  section. The video autoplays muted with Sound and Pause/Play controls, stays
+  paused for visitors who prefer reduced motion, and the page meets WCAG AA
+  contrast in both themes and fits 320px-wide screens. (#765)
 
 ## v0.31.0 — 2026-12-05
 
