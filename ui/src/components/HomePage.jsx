@@ -116,16 +116,20 @@ function HookVideo() {
     }
   }
 
-  // WCAG 2.2.2: autoplaying, looping motion needs a way to pause it.
+  // WCAG 2.2.2: autoplaying, looping motion needs a way to pause it. The
+  // button's state follows the element's own play/pause events, so it stays
+  // right when Sound on restarts playback or the browser rejects play().
   function togglePlayback() {
     const video = videoRef.current;
-    if (paused) {
+    if (video.paused) {
       Promise.resolve(video.play()).catch(() => {});
     } else {
       video.pause();
     }
-    setPaused(!paused);
   }
+
+  const handlePlay = () => setPaused(false);
+  const handlePause = () => setPaused(true);
 
   return (
     <div
@@ -143,6 +147,8 @@ function HookVideo() {
         autoPlay={!reducedMotion}
         controls={reducedMotion}
         muted={!soundOn}
+        onPlay={handlePlay}
+        onPause={handlePause}
         loop
         playsInline
         preload="metadata"

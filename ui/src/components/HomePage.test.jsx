@@ -139,22 +139,51 @@ describe("HomePage", () => {
     expect(screen.getByRole("button", { name: /Sound on/ })).toBeTruthy();
   });
 
+  // jsdom never plays media, so mirror the browser: play()/pause() update
+  // `paused` and fire the matching event.
+  function wireMediaEvents(video, { rejectPlay = false } = {}) {
+    let isPaused = false;
+    Object.defineProperty(video, "paused", { configurable: true, get: () => isPaused });
+    pauseSpy.mockImplementation(() => {
+      isPaused = true;
+      fireEvent.pause(video);
+    });
+    playSpy.mockImplementation(() => {
+      if (rejectPlay) return Promise.reject(new Error("NotAllowedError"));
+      isPaused = false;
+      fireEvent.play(video);
+      return Promise.resolve();
+    });
+  }
+
   it("pause button stops the looping video and play resumes it", async () => {
     const { container } = await act(async () => renderHome());
+    wireMediaEvents(container.querySelector("video"));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause video" })));
     expect(pauseSpy).toHaveBeenCalledTimes(1);
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Play video" })));
     expect(playSpy).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy();
-    expect(container.querySelector("video")).toBeTruthy();
   });
 
-  it("swallows a rejected play() when resuming is blocked", async () => {
-    playSpy.mockImplementation(() => Promise.reject(new Error("NotAllowedError")));
-    await act(async () => renderHome());
+  it("stays on Play video when resuming is blocked", async () => {
+    const { container } = await act(async () => renderHome());
+    wireMediaEvents(container.querySelector("video"), { rejectPlay: true });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause video" })));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Play video" })));
+    expect(playSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy();
+  });
+
+  it("Sound on after pausing restarts playback and restores the pause control", async () => {
+    const { container } = await act(async () => renderHome());
+    wireMediaEvents(container.querySelector("video"));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause video" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Sound on/ })));
     expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Pause video" })));
+    expect(pauseSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy();
   });
 
   it("swallows a rejected play() when the browser blocks audio", async () => {
