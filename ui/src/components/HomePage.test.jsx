@@ -154,7 +154,18 @@ describe("HomePage", () => {
       fireEvent.play(video);
       return Promise.resolve();
     });
+    // Autoplay starting.
+    act(() => {
+      fireEvent.play(video);
+    });
   }
+
+  it("offers Play video until autoplay actually starts (e.g. when blocked)", async () => {
+    const { container } = await act(async () => renderHome());
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy();
+    await act(async () => fireEvent.play(container.querySelector("video")));
+    expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy();
+  });
 
   it("pause button stops the looping video and play resumes it", async () => {
     const { container } = await act(async () => renderHome());
@@ -201,7 +212,7 @@ describe("HomePage", () => {
     expect(video.controls).toBe(true);
     expect(pauseSpy).toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: /Sound on/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Pause video" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /(Pause|Play) video/ })).toBeNull();
   });
 });
 

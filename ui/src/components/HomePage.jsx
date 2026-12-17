@@ -97,7 +97,9 @@ function HookVideo() {
   const videoRef = useRef(null);
   const [soundOn, setSoundOn] = useState(false);
   const [reducedMotion] = useState(prefersReducedMotion);
-  const [paused, setPaused] = useState(false);
+  // Start as paused and let the element's play event flip it, so a browser
+  // that blocks autoplay leaves the control offering "Play video".
+  const [paused, setPaused] = useState(true);
 
   useEffect(() => {
     if (reducedMotion) videoRef.current?.pause();
