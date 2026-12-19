@@ -32,6 +32,7 @@ from hive.storage import (
     _BINDING_WRITE_ATTEMPTS,
     AGENT_STALE_SECONDS,
     AGENT_TTL_SECONDS,
+    BindingContention,
     HiveStorage,
 )
 from tests.unit.test_storage import storage  # noqa: F401 — fixture discovered by name
@@ -1033,7 +1034,38 @@ class TestBindingConcurrency:
         assert raw is not None
         assert int(raw["version"]) == 5
 
-    def test_last_attempt_is_unconditional(self, storage, monkeypatch):  # noqa: F811
+    @pytest.mark.parametrize("unbind", [False, True])
+    def test_every_attempt_lost_raises_binding_contention(
+        self,
+        storage,  # noqa: F811
+        monkeypatch,
+        unbind,
+    ):
+        """No attempt writes unconditionally: an always-losing rewrite gives up
+        rather than overwrite a binding written after its read."""
+        table = MagicMock()
+        table.get_item.return_value = {
+            "Item": {
+                **_binding_key(),
+                "workspace_id": "ws-1",
+                "checkins": {"amy": _ago(minutes=1)},
+                "version": 7,
+                "updated_at": _ago(minutes=1),
+            }
+        }
+        table.put_item.side_effect = _client_error("ConditionalCheckFailedException", "PutItem")
+        monkeypatch.setattr(storage, "table", table)
+        with pytest.raises(BindingContention, match="client-x"):
+            if unbind:
+                storage.unbind_client_agent("client-x", "amy")
+            else:
+                storage.bind_client_agent("client-x", "ws-1", "bob")
+        calls = table.put_item.call_args_list
+        assert len(calls) == _BINDING_WRITE_ATTEMPTS
+        assert table.get_item.call_count == _BINDING_WRITE_ATTEMPTS
+        assert all("ConditionExpression" in c.kwargs for c in calls)
+
+    def test_wins_on_the_last_attempt(self, storage, monkeypatch):  # noqa: F811
         table = MagicMock()
         table.get_item.return_value = {
             "Item": {**_binding_key(), "workspace_id": "ws-1", "checkins": {}, "version": 7}
@@ -1044,8 +1076,7 @@ class TestBindingConcurrency:
         storage.bind_client_agent("client-x", "ws-1", "amy")
         calls = table.put_item.call_args_list
         assert len(calls) == _BINDING_WRITE_ATTEMPTS
-        assert all("ConditionExpression" in c.kwargs for c in calls[:-1])
-        assert "ConditionExpression" not in calls[-1].kwargs
+        assert "ConditionExpression" in calls[-1].kwargs
         assert calls[-1].kwargs["Item"]["version"] == 8
         assert set(calls[-1].kwargs["Item"]["checkins"]) == {"amy"}
 

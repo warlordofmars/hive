@@ -391,6 +391,24 @@ class TestCheckin:
         with pytest.raises(ToolError, match="Insufficient scope"):
             await _checkin(ctx)
 
+    async def test_binding_contention_asks_to_retry(self, env, metric):
+        from hive.storage import BindingContention, HiveStorage
+
+        client_id, ctx = env.connect()
+        busy = MagicMock(side_effect=BindingContention("busy"))
+        with (
+            patch.object(HiveStorage, "bind_client_agent", busy),
+            pytest.raises(
+                ToolError, match=r"Too many simultaneous check-ins.*checkin\(agent='me'\)"
+            ),
+        ):
+            await _checkin(ctx)
+        assert _tool_errors(metric, "checkin") == 1
+        # The profile was saved; a retry once the binding is free completes the check-in.
+        assert env.agent().inboxes == ["for:me"]
+        await _checkin(ctx)
+        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["me"])
+
 
 # ---------------------------------------------------------------------------
 # inbox
@@ -974,6 +992,26 @@ class TestCheckout:
         _, ctx = env.connect(scope="memories:read")
         with pytest.raises(ToolError, match="Insufficient scope"):
             await _checkout(ctx)
+
+    async def test_binding_contention_asks_to_retry(self, env, metric):
+        from hive.storage import BindingContention, HiveStorage
+
+        client_id, ctx = env.connect()
+        await _checkin(ctx)
+        busy = MagicMock(side_effect=BindingContention("busy"))
+        with (
+            patch.object(HiveStorage, "unbind_client_agent", busy),
+            pytest.raises(
+                ToolError, match=r"Too many simultaneous check-ins.*checkout\(agent='me'\)"
+            ),
+        ):
+            await _checkout(ctx)
+        assert _tool_errors(metric, "checkout") == 1
+        # Still bound, so the retry is allowed and finishes the checkout.
+        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["me"])
+        body = await _checkout(ctx)
+        assert body["inboxes"] == ["for:me"]
+        assert env.storage.get_client_agents(client_id) is None
 
     async def test_title_and_annotations(self):
         from hive.server import mcp

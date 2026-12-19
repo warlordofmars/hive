@@ -73,8 +73,7 @@ AGENT_STALE_SECONDS = 7 * 86400
 MAX_BOUND_AGENTS = 200
 # Attempts at an optimistic-locked binding rewrite. Each lost race means
 # another writer succeeded, so up to this many concurrent check-ins on one
-# client all land. The last attempt is unconditional, so a check-in never
-# fails because of contention.
+# client all land; past that the rewrite raises ``BindingContention``.
 _BINDING_WRITE_ATTEMPTS = 10
 
 # How long a blob_commit holds its reservation claim (#718); comfortably
@@ -96,6 +95,14 @@ REFRESH_TOKEN_TTL_SECONDS = 86400 * 30  # 30 days
 AUTH_CODE_TTL_SECONDS = 300  # 5 minutes
 PENDING_AUTH_TTL_SECONDS = 600  # 10 minutes (enough for Google login flow)
 MGMT_PENDING_STATE_TTL_SECONDS = 600  # 10 minutes (enough for Google login flow)
+
+
+class BindingContention(Exception):
+    """Every attempt at a client-binding rewrite lost a race (#756).
+
+    Raised rather than writing unconditionally, which could silently drop
+    another session's check-in. The caller can simply retry.
+    """
 
 
 class VersionConflict(Exception):
@@ -859,12 +866,16 @@ class HiveStorage:
         drops names not checked in for ``AGENT_STALE_SECONDS`` and keeps at
         most ``MAX_BOUND_AGENTS``; the item itself expires that long after
         the last write. Checking in under another workspace than the one
-        bound starts a new set of names.
+        bound starts a new set of names. Raises ``BindingContention`` if too
+        many writers race on the binding.
         """
         self._rewrite_client_binding(client_id, workspace_id=workspace_id, add=name)
 
     def unbind_client_agent(self, client_id: str, name: str) -> None:
-        """Drop ``name`` from ``client_id``'s binding (``checkout``, #756)."""
+        """Drop ``name`` from ``client_id``'s binding (``checkout``, #756).
+
+        Raises ``BindingContention`` if too many writers race on the binding.
+        """
         self._rewrite_client_binding(client_id, remove=name)
 
     def _rewrite_client_binding(
@@ -879,11 +890,11 @@ class HiveStorage:
 
         Every rewrite moves a pre-#756 item (an ``agents`` string set) to the
         ``checkins`` map and prunes stale names. A write that loses a race
-        re-reads and tries again; the last attempt writes unconditionally.
+        re-reads and tries again; when every attempt loses, raises
+        ``BindingContention`` (nothing is written).
         """
         key = {"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"}
-        # The last attempt is unconditional: it returns or raises, never falls through.
-        for attempt in range(_BINDING_WRITE_ATTEMPTS):  # pragma: no branch
+        for _ in range(_BINDING_WRITE_ATTEMPTS):
             item = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
             if item is None and add is None:
                 return  # nothing bound, nothing to remove
@@ -906,16 +917,19 @@ class HiveStorage:
                     "version": version + 1,
                     "updated_at": now.isoformat(),
                     "ttl": int(now.timestamp()) + AGENT_STALE_SECONDS,
-                }
+                },
+                "ConditionExpression": _binding_unchanged(item),
             }
-            if attempt < _BINDING_WRITE_ATTEMPTS - 1:
-                kwargs["ConditionExpression"] = _binding_unchanged(item)
             try:
                 self.table.put_item(**kwargs)
                 return
             except ClientError as exc:
                 if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                     raise
+        raise BindingContention(
+            f"client binding for {client_id!r} changed under every one of "
+            f"{_BINDING_WRITE_ATTEMPTS} attempts"
+        )
 
     def get_client_agents(self, client_id: str) -> tuple[str, list[str]] | None:
         """``(workspace_id, agent names)`` bound to ``client_id``, or ``None``.
