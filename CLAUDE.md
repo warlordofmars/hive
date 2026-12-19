@@ -94,6 +94,7 @@ hive/
 ├── tests/
 │   ├── unit/                  # Pure logic, no AWS deps
 │   ├── integration/           # Tests against DynamoDB Local
+│   ├── infra/                 # CDK template assertions (needs `--group infra`)
 │   └── e2e/                   # Playwright tests against deployed env
 │       ├── test_mcp_e2e.py
 │       ├── test_auth_e2e.py
@@ -240,6 +241,9 @@ hive/
 - Playwright for UI e2e tests
 - Unit tests: no AWS deps, fully mocked
 - Integration tests: run against DynamoDB Local
+- Infra tests (`tests/infra/`): synthesize `HiveStack` in-process and assert
+  template properties; need `uv sync --group infra` + Node, skip without CDK,
+  and run in CI's Infra Synth job (`uv run pytest tests/infra -v`)
 - E2e tests: run against deployed AWS dev environment
 - **100% coverage required** — both Python (pytest-cov) and JS (vitest v8);
   CI fails below 100%
