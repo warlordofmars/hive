@@ -331,6 +331,8 @@ class AgentRecord(BaseModel):
     listening: Literal["push", "polling", "none"] = "none"
     presence_until: datetime | None = None
     last_seen: datetime | None = None
+    # Set by ``checkout`` (#756), cleared by the next ``checkin``.
+    ended_at: datetime | None = None
     created_at: datetime = Field(default_factory=_now_utc)
     updated_at: datetime = Field(default_factory=_now_utc)
 
@@ -351,6 +353,7 @@ class AgentRecord(BaseModel):
             listening=item.get("listening", "none"),
             presence_until=_dt("presence_until"),
             last_seen=_dt("last_seen"),
+            ended_at=_dt("ended_at"),
             created_at=_dt("created_at") or _now_utc(),
             updated_at=_dt("updated_at") or _now_utc(),
         )

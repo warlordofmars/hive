@@ -135,12 +135,18 @@ hive/
 - `share_file(key, file, tags[], ttl_seconds, pin)` — ChatGPT file input
   (`openai/fileParams`); Hive fetches the file server-side
 - `checkin(agent, inboxes[], status, listening, presence_s)` — declare
-  which agent this session is; binds the OAuth client for the mail flag
+  which agent this session is; binds the OAuth client for the mail flag.
+  `inboxes` omitted keeps the current ones; `[]` means `[for:<agent>]` only
 - `inbox(agent, wait_s, thread, limit, peek)` — unread agent mail
   (memories tagged `for:<agent>`), oldest first; long-polls up to `wait_s`
-- `agents()` — agents in the workspace with presence + unread counts
+- `checkout(agent)` — end a session's check-in (#756): presence ends,
+  inboxes reset to `[for:<agent>]`, name unbound from the client, record
+  TTL cut to 7 days; read state kept. Caller must be bound to the name
+- `agents(include_gone)` — agents in the workspace with presence + unread
+  counts; hides checked-out agents and ones not seen for 7 days by default
 - Mail flag (#734): once a client has checked in, other tool results carry
-  `_meta.hive.mail` plus one `[Hive mail] …` text line when mail is unread
+  `_meta.hive.mail` plus one `[Hive mail] …` text line when mail is unread;
+  covers the client's 4 most recently checked-in names (#756)
 
 ## Auth
 
@@ -190,8 +196,15 @@ hive/
   - Agent records: `PK=AGENTS#{workspace}`, `SK=AGENT#{name}` (inboxes,
     per-inbox read floors + delivered sort keys, presence; TTL 30 days
     after last seen)
-  - Client→agents binding: `PK=CLIENTAGENTS#{client_id}`, `SK=META`
-    (agent names for the mail flag; TTL 30 days)
+  - Agent records also carry `ended_at` after a `checkout` (TTL then 7
+    days after the checkout; the next `checkin` clears it)
+  - Client→agents binding: `PK=CLIENTAGENTS#{client_id}`, `SK=META` —
+    `checkins` map `{name: last check-in ISO}` + `version` (optimistic
+    lock; rewrites are read-modify-write) (#756). Names not checked in for
+    7 days (`AGENT_STALE_SECONDS`) are pruned on write and ignored on read;
+    at most 200 names; TTL 7 days after the last write. Pre-#756 items
+    hold a bare `agents` string set — read as checked in at `updated_at`
+    and migrated to `checkins` on the next write
 - GSIs:
   - `TagIndex` — `GSI2PK=TAG#{tag}`, `GSI2SK=memory_id` (for list_memories)
   - `ClientIdIndex` — `GSI3PK=CLIENT#{client_id}` (for client lookups)
