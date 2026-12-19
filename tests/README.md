@@ -1,6 +1,6 @@
 # Tests
 
-Three layers of tests, each with different dependencies and scope.
+Four layers of tests, each with different dependencies and scope.
 
 ```
 tests/
@@ -12,6 +12,8 @@ tests/
 │   ├── test_mcp_tools.py
 │   ├── test_api.py
 │   └── test_oauth.py
+├── infra/             # CDK template assertions (in-process synth)
+│   └── test_waf_web_acl.py
 └── e2e/               # Against the deployed AWS stack
     ├── conftest.py        # live_token fixture (DCR + PKCE)
     ├── test_auth_e2e.py
@@ -65,6 +67,17 @@ docker rm -f dynamo-local
 
 Covers: full MCP tool round-trips (remember → recall → forget → list), API endpoint behavior, OAuth authorization code flow, token refresh, token revocation.
 
+## Infra tests
+
+Synthesize `HiveStack` in-process and assert properties of the CloudFormation
+template (e.g. the WAF scope-down exemptions, #761). They need the `infra`
+dependency group and Node.js (jsii); without CDK installed they skip.
+
+```bash
+uv sync --group dev --group infra
+uv run pytest tests/infra -v
+```
+
 ## E2E tests
 
 Run against the **deployed AWS stack**. Require valid Lambda Function URLs and a CloudFront URL.
@@ -75,7 +88,7 @@ Run against the **deployed AWS stack**. Require valid Lambda Function URLs and a
 |---|---|---|
 | `HIVE_API_URL` | all e2e | API Lambda Function URL |
 | `HIVE_MCP_URL` | `test_mcp_e2e.py` | MCP Lambda Function URL |
-| `HIVE_UI_URL` | `test_ui_e2e.py` | CloudFront UI URL |
+| `HIVE_UI_URL` | `test_ui_e2e.py`, no-User-Agent `/.well-known/` checks in `test_auth_e2e.py` | CloudFront UI URL (the WAF only fronts this URL) |
 
 All three can be found in the CloudFormation stack outputs:
 
@@ -113,7 +126,8 @@ E2E tests **self-issue tokens** via the `live_token` fixture in `conftest.py`. I
 ### Skip behaviour
 
 Tests skip gracefully when the required env vars are not set:
-- `test_auth_e2e.py` — skips if `HIVE_API_URL` unset
+- `test_auth_e2e.py` — skips if `HIVE_API_URL` unset; the no-User-Agent
+  `/.well-known/` checks also skip if `HIVE_UI_URL` is unset or points at localhost
 - `test_mcp_e2e.py` — skips if `HIVE_MCP_URL` unset
 - `test_ui_e2e.py` — skips if `HIVE_UI_URL` unset
 
@@ -124,6 +138,7 @@ Tests skip gracefully when the required env vars are not set:
 | Lint & Type Check | ruff + mypy | all PRs + pushes to main |
 | Unit Tests | `tests/unit/` | all PRs + pushes to main |
 | Integration Tests | `tests/integration/` | all PRs + pushes to main (spins up DynamoDB Local via Docker) |
+| Infra Synth | `tests/infra/` + `cdk synth` | all PRs + pushes to main |
 | Frontend Tests & Build | vitest + `npm run build` | all PRs + pushes to main |
 | CDK Deploy | — | pushes to main only (after all CI jobs pass) |
 | E2E Tests | `tests/e2e/` | pushes to main only (after CDK Deploy succeeds) |
