@@ -110,7 +110,7 @@ from hive.rate_limiter import (
     charge_daily,
     check_rate_limit,
 )
-from hive.storage import AGENT_STALE_SECONDS, HiveStorage, VersionConflict
+from hive.storage import AGENT_STALE_SECONDS, BindingContention, HiveStorage, VersionConflict
 from hive.vector_store import VectorIndexNotFoundError, VectorStore
 
 configure_logging("mcp")
@@ -1816,6 +1816,13 @@ def _commit_read_state(
     logger.warning("inbox read state not saved after retries for agent '%s'", record.name)
 
 
+def _binding_busy(tool: str, name: str) -> ToolError:
+    """Error for a client binding that lost every write race (#756)."""
+    return ToolError(
+        f"Too many simultaneous check-ins on this connection. Try {tool}(agent={name!r}) again."
+    )
+
+
 def _client_bound_to(storage: HiveStorage, client_id: str, workspace_id: str, name: str) -> bool:
     """Whether this connection checked in as ``name`` in ``workspace_id``.
 
@@ -1893,7 +1900,12 @@ async def checkin(
         start = initial_floor(now)
         storage.ensure_agent_floors(workspace_id, name, missing, start)
         record.floors.update({i: start for i in missing})
-    storage.bind_client_agent(client_id, workspace_id, name)
+    try:
+        storage.bind_client_agent(client_id, workspace_id, name)
+    except BindingContention as exc:
+        # The profile is already saved; a retried checkin is idempotent.
+        await emit_metric("ToolErrors", operation="checkin")
+        raise _binding_busy("checkin", name) from exc
     _MAIL_FLAG_CACHE.pop(client_id, None)
     scan = scan_unread(storage, record, now=now)
     logger.info(
@@ -2167,7 +2179,12 @@ async def checkout(
     record = storage.end_agent_session(
         workspace_id, name, inboxes=validate_inboxes(name, None), now=now
     )
-    storage.unbind_client_agent(client_id, name)
+    try:
+        storage.unbind_client_agent(client_id, name)
+    except BindingContention as exc:
+        # The session is already ended; a retried checkout repeats that harmlessly.
+        await emit_metric("ToolErrors", operation="checkout")
+        raise _binding_busy("checkout", name) from exc
     _MAIL_FLAG_CACHE.pop(client_id, None)
     logger.info("Agent '%s' checked out", name, extra={"tool": "checkout", "status": "success"})
     await emit_metric("ToolInvocations", operation="checkout")
