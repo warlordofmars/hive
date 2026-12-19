@@ -179,6 +179,23 @@ def _binding_checkins(item: dict[str, Any]) -> dict[str, str]:
     return checkins
 
 
+def _binding_unchanged(item: dict[str, Any] | None) -> Any:
+    """Condition that the binding item is still exactly as ``item`` read it.
+
+    ``version`` catches new-code writers. ``updated_at`` catches pre-#756
+    writers still running mid-deploy, which ``ADD agents`` and ``SET
+    updated_at`` without touching ``version``.
+    """
+    if item is None:
+        return Attr("PK").not_exists()
+    same_version: Any = (
+        Attr("version").eq(item["version"]) if "version" in item else Attr("version").not_exists()
+    )
+    if "updated_at" in item:
+        return same_version & Attr("updated_at").eq(item["updated_at"])
+    return same_version & Attr("updated_at").not_exists()
+
+
 def _fresh_checkins(checkins: dict[str, str], now: datetime) -> list[tuple[str, str]]:
     """``(name, checked_in_at)`` pairs still within ``AGENT_STALE_SECONDS``.
 
@@ -728,7 +745,12 @@ class HiveStorage:
         presence_until: datetime,
         now: datetime,
     ) -> None:
-        """Refresh ``last_seen``/presence after an ``inbox`` call (agent must exist)."""
+        """Refresh ``last_seen``/presence after an ``inbox`` call.
+
+        A silent no-op when the agent has no record, or has checked out
+        (#756): an ``inbox`` call still in flight when a ``checkout`` lands
+        must not revive the ended session's presence or its shorter TTL.
+        """
         sets = ["last_seen = :now", "updated_at = :now", "presence_until = :until", "#ttl = :ttl"]
         values: dict[str, Any] = {
             ":now": now.isoformat(),
@@ -742,7 +764,7 @@ class HiveStorage:
             self.table.update_item(
                 Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
                 UpdateExpression="SET " + ", ".join(sets),
-                ConditionExpression=Attr("PK").exists(),
+                ConditionExpression=Attr("PK").exists() & Attr("ended_at").not_exists(),
                 ExpressionAttributeNames={"#ttl": "ttl"},
                 ExpressionAttributeValues=values,
             )
@@ -887,12 +909,7 @@ class HiveStorage:
                 }
             }
             if attempt < _BINDING_WRITE_ATTEMPTS - 1:
-                if item is None:
-                    kwargs["ConditionExpression"] = Attr("PK").not_exists()
-                elif "version" in item:
-                    kwargs["ConditionExpression"] = Attr("version").eq(item["version"])
-                else:
-                    kwargs["ConditionExpression"] = Attr("version").not_exists()
+                kwargs["ConditionExpression"] = _binding_unchanged(item)
             try:
                 self.table.put_item(**kwargs)
                 return
