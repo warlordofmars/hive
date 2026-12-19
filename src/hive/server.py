@@ -2159,8 +2159,8 @@ async def checkout(
     reading shared role inboxes, so their mail stops counting as unread
     for a session that is over, and this connection stops carrying the
     mail flag for the name. ``agents()`` leaves the name out from then on,
-    and its record expires after 7 days. Your read state is kept; call
-    ``checkin`` again to come back.
+    and its record expires after 7 days. Your read state and listening
+    mode are kept; call ``checkin`` again to come back.
     """
     storage, client_id = await _auth(ctx, required_scope="memories:write")
     try:

@@ -526,7 +526,7 @@ class TestTouchAgentPresence:
         assert record.presence_until == ended
         assert record.last_seen == ended
         assert record.ended_at == ended
-        assert record.listening == "none"
+        assert record.listening == "polling"
         assert int(_raw_agent(storage)["ttl"]) == int(ended.timestamp()) + AGENT_STALE_SECONDS
 
     def test_other_client_errors_reraised(self, storage, monkeypatch):  # noqa: F811
@@ -548,7 +548,9 @@ class TestEndAgentSession:
         record = storage.end_agent_session("ws-1", "amy", inboxes=["for:amy"], now=ended)
         assert record is not None
         assert record.inboxes == ["for:amy"]
-        assert record.listening == "none"
+        # The stored mode is kept for the next check-in; presence has ended.
+        assert record.listening == "push"
+        assert record.is_live is False
         assert record.presence_until == ended
         assert record.last_seen == ended
         assert record.ended_at == ended

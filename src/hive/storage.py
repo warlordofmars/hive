@@ -784,24 +784,24 @@ class HiveStorage:
     ) -> AgentRecord | None:
         """End an agent's session (``checkout``, #756); ``None`` if it has no record.
 
-        Presence ends now, listening becomes ``none`` and the agent reads only
-        ``inboxes`` (its own), so a shared role inbox stops counting as unread
-        for a session that is over. The record expires ``AGENT_STALE_SECONDS``
-        from now instead of 30 days after it was last seen. Read state
-        (floors, delivered) is left as it is.
+        Presence ends now and the agent reads only ``inboxes`` (its own), so
+        a shared role inbox stops counting as unread for a session that is
+        over. The record expires ``AGENT_STALE_SECONDS`` from now instead of
+        30 days after it was last seen. The stored ``listening`` mode is kept
+        for a later check-in (an agent that isn't live already reads as not
+        listening), and read state (floors, delivered) is left as it is.
         """
         try:
             resp = self.table.update_item(
                 Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
                 UpdateExpression=(
-                    "SET presence_until = :now, listening = :none, inboxes = :inboxes, "
+                    "SET presence_until = :now, inboxes = :inboxes, "
                     "last_seen = :now, updated_at = :now, ended_at = :now, #ttl = :ttl"
                 ),
                 ConditionExpression=Attr("PK").exists(),
                 ExpressionAttributeNames={"#ttl": "ttl"},
                 ExpressionAttributeValues={
                     ":now": now.isoformat(),
-                    ":none": "none",
                     ":inboxes": inboxes,
                     ":ttl": int(now.timestamp()) + AGENT_STALE_SECONDS,
                 },

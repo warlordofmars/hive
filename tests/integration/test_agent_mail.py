@@ -270,7 +270,7 @@ class TestAgentMailSessions:
         record = env.storage.get_agent(env.workspace_id, "sess-1")
         assert record is not None
         assert record.ended_at is not None
-        assert record.listening == "none"
+        assert record.is_live is False
         assert record.inboxes == ["for:sess-1"]
         binding = env.storage.get_client_agents(client_id)
         assert binding is None or "sess-1" not in binding[1]
@@ -281,6 +281,7 @@ class TestAgentMailSessions:
         everyone = (await agents(include_gone=True, ctx=ctx)).structured_content
         ended = next(a for a in everyone["agents"] if a["agent"] == "sess-1")
         assert ended["ended_at"] is not None
+        assert ended["listening"] == "none"
         assert ended["unread"] == 0
 
         with pytest.raises(ToolError, match="already checked out"):
@@ -293,9 +294,11 @@ class TestAgentMailSessions:
             await checkin("sess-1", inboxes=["for:sess-1", "for:sess-role"], ctx=ctx)
         ).structured_content
         assert again["unread"] == 1
+        assert again["listening"] == "polling"
         record = env.storage.get_agent(env.workspace_id, "sess-1")
         assert record is not None
         assert record.ended_at is None
+        assert record.is_live
 
     async def test_checkin_with_empty_inboxes_resets_to_own(self, env):
         from hive.server import checkin
