@@ -110,7 +110,7 @@ from hive.rate_limiter import (
     charge_daily,
     check_rate_limit,
 )
-from hive.storage import HiveStorage, VersionConflict
+from hive.storage import AGENT_STALE_SECONDS, HiveStorage, VersionConflict
 from hive.vector_store import VectorIndexNotFoundError, VectorStore
 
 configure_logging("mcp")
@@ -472,6 +472,8 @@ def _tool_result(
 # client reuses the last answer for a few seconds instead of re-scanning.
 _MAIL_FLAG_CACHE: dict[str, tuple[float, list[dict[str, Any]] | None]] = {}
 _MAIL_FLAG_CACHE_S = 3.0
+# The mail flag reports this many of a client's agent names at most.
+_MAIL_FLAG_AGENTS = 4
 
 
 def _mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[str, Any]] | None:
@@ -497,12 +499,20 @@ def _compute_mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[s
         # never report another workspace's mail.
         return None
     now = datetime.now(timezone.utc)
-    epoch = datetime.min.replace(tzinfo=timezone.utc)
-    # Several sessions can share a client; report the most recently active.
-    records = [r for r in (storage.get_agent(workspace_id, n) for n in names[:25]) if r]
-    records.sort(key=lambda r: r.last_seen or epoch, reverse=True)
+    # Several sessions can share a client (every claude.ai chat does, often
+    # each under its own name): report the names it checked in as most
+    # recently (#756). A name whose record has expired is skipped before
+    # the limit applies, so it never takes a slot.
+    records: list[AgentRecord] = []
+    for name in names:  # most recently checked in first
+        record = storage.get_agent(workspace_id, name)
+        if record is None:
+            continue
+        records.append(record)
+        if len(records) == _MAIL_FLAG_AGENTS:
+            break
     summaries: list[dict[str, Any]] = []
-    for agent in records[:4]:
+    for agent in records:
         name = agent.name
         scan = scan_unread(storage, agent, now=now, max_per_inbox=100)
         summaries.append(
@@ -1806,6 +1816,16 @@ def _commit_read_state(
     logger.warning("inbox read state not saved after retries for agent '%s'", record.name)
 
 
+def _client_bound_to(storage: HiveStorage, client_id: str, workspace_id: str, name: str) -> bool:
+    """Whether this connection checked in as ``name`` in ``workspace_id``.
+
+    Only such a connection may consume the agent's mail or check it out.
+    A ``checkout`` or a week without a check-in ends the binding.
+    """
+    binding = storage.get_client_agents(client_id)
+    return binding is not None and binding[0] == workspace_id and name in binding[1]
+
+
 @mcp.tool(
     title="Check in",
     annotations={
@@ -1819,7 +1839,8 @@ async def checkin(
     agent: Annotated[str, "Your agent name, e.g. 'mc-code-tv' (lowercase letters, digits, . _ -)"],
     inboxes: Annotated[
         list[str] | None,
-        "Inbox tags you read, e.g. ['for:mc-code-tv', 'for:mc-code']. Default ['for:<agent>'].",
+        "Inbox tags you read, e.g. ['for:mc-code-tv', 'for:mc-code']. Omit to keep your "
+        "current inboxes (['for:<agent>'] for a new agent); [] means only ['for:<agent>'].",
     ] = None,
     status: Annotated[str | None, "Short status other agents see (max 200 chars)"] = None,
     listening: Annotated[
@@ -1839,11 +1860,14 @@ async def checkin(
     unread messages, other agents can see you're present in ``agents()``,
     and ``inbox(agent)`` returns your unread mail. Check in at the start of
     a session; calling it again updates your inboxes, status and presence.
+    If each session checks in under its own name, call ``checkout`` when
+    the session ends.
     """
     storage, client_id = await _auth(ctx, required_scope="memories:write")
     try:
         name = validate_agent_name(agent)
-        inbox_tags = validate_inboxes(name, inboxes) if inboxes else None
+        # None keeps the current inboxes; [] resets them to the agent's own.
+        inbox_tags = validate_inboxes(name, inboxes) if inboxes is not None else None
         status_value = validate_status(status)
         listening_value = validate_listening(listening)
         if not 60 <= presence_s <= MAX_PRESENCE_SECONDS:
@@ -1955,16 +1979,14 @@ async def inbox(
     if record is None:
         await emit_metric("ToolErrors", operation="inbox")
         raise ToolError(f"Agent '{name}' hasn't checked in. Call checkin(agent={name!r}) first.")
-    if not peek:
+    if not peek and not _client_bound_to(storage, client_id, workspace_id, name):
         # Marking mail read consumes it, so only a connection that checked in
         # as this agent may do it; anyone in the workspace can still peek.
-        binding = storage.get_client_agents(client_id)
-        if binding is None or binding[0] != workspace_id or name not in binding[1]:
-            await emit_metric("ToolErrors", operation="inbox")
-            raise ToolError(
-                f"This connection hasn't checked in as '{name}'. Call "
-                f"checkin(agent={name!r}) first, or pass peek=true to only look."
-            )
+        await emit_metric("ToolErrors", operation="inbox")
+        raise ToolError(
+            f"This connection hasn't checked in as '{name}'. Call "
+            f"checkin(agent={name!r}) first, or pass peek=true to only look."
+        )
     thread_filter = thread.removeprefix("thread:") if thread else None
 
     deadline = t0 + wait_s
@@ -2038,30 +2060,46 @@ async def inbox(
     return response
 
 
+def _agent_gone(record: AgentRecord, cutoff: datetime) -> bool:
+    """Checked out, or not seen since ``cutoff`` — and not live (#756)."""
+    if record.is_live:
+        return False
+    return record.ended_at is not None or record.last_seen is None or record.last_seen < cutoff
+
+
 @mcp.tool(
     title="Agents",
     annotations={"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
 )
-async def agents(ctx: Context | None = None) -> dict[str, Any]:
+async def agents(
+    include_gone: Annotated[
+        bool, "Also list agents that checked out or haven't been seen for 7 days"
+    ] = False,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
     """List the agents checked in to this workspace, with presence and unread mail.
 
     Use it before asking another agent something: ``live`` with
     ``listening: polling`` or ``push`` means it should see your message
     within seconds, so you can ``inbox(wait_s=...)`` for the reply; an agent
     that's away will see it next time it runs. Unread counts are shown for
-    the most recently active agents.
+    the most recently active agents. Agents that checked out or haven't
+    been seen for 7 days are left out (``hidden`` counts them) unless
+    ``include_gone`` is true.
     """
     storage, client_id = await _auth(ctx, required_scope=_MEMORIES_READ_SCOPE)
     workspace_id = _mail_workspace(storage)
     now = datetime.now(timezone.utc)
     epoch = datetime.min.replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(seconds=AGENT_STALE_SECONDS)
     records = sorted(
         storage.list_agents(workspace_id),
         key=lambda a: a.last_seen or epoch,
         reverse=True,
     )
+    shown = records if include_gone else [r for r in records if not _agent_gone(r, cutoff)]
     listed = []
-    for position, record in enumerate(records):
+    for position, record in enumerate(shown):
         unread: int | None = None
         if position < AGENTS_WITH_COUNTS:
             unread = scan_unread(storage, record, now=now, max_per_inbox=100).count
@@ -2076,13 +2114,70 @@ async def agents(ctx: Context | None = None) -> dict[str, Any]:
                 "presence_until": (
                     record.presence_until.isoformat() if record.presence_until else None
                 ),
+                "ended_at": record.ended_at.isoformat() if record.ended_at else None,
                 "unread": unread,
             }
         )
     await emit_metric("ToolInvocations", operation="agents")
     return _tool_result(
-        {"agents": listed, "count": len(listed)}, storage, client_id, mail_flag=False
+        {"agents": listed, "count": len(listed), "hidden": len(records) - len(shown)},
+        storage,
+        client_id,
+        mail_flag=False,
     )
+
+
+@mcp.tool(
+    title="Check out",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def checkout(
+    agent: Annotated[str, "The agent name this session checked in as (e.g. 'mc-chat-1218-q4m')"],
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """End your check-in when your session is over.
+
+    Call it once, at the end of a session that checked in under a name of
+    its own (for example one name per chat). Your presence ends, you stop
+    reading shared role inboxes, so their mail stops counting as unread
+    for a session that is over, and this connection stops carrying the
+    mail flag for the name. ``agents()`` leaves the name out from then on,
+    and its record expires after 7 days. Your read state is kept; call
+    ``checkin`` again to come back.
+    """
+    storage, client_id = await _auth(ctx, required_scope="memories:write")
+    try:
+        name = validate_agent_name(agent)
+    except MailError as exc:
+        await emit_metric("ToolErrors", operation="checkout")
+        raise ToolError(str(exc)) from exc
+    workspace_id = _mail_workspace(storage)
+    if not _client_bound_to(storage, client_id, workspace_id, name):
+        await emit_metric("ToolErrors", operation="checkout")
+        raise ToolError(
+            f"This connection isn't checked in as '{name}': it never checked in under "
+            "that name, or it already checked out."
+        )
+    now = datetime.now(timezone.utc)
+    record = storage.end_agent_session(
+        workspace_id, name, inboxes=validate_inboxes(name, None), now=now
+    )
+    storage.unbind_client_agent(client_id, name)
+    _MAIL_FLAG_CACHE.pop(client_id, None)
+    logger.info("Agent '%s' checked out", name, extra={"tool": "checkout", "status": "success"})
+    await emit_metric("ToolInvocations", operation="checkout")
+    result = {
+        "agent": name,
+        "ended_at": now.isoformat(),
+        # Empty when the agent's record had already expired.
+        "inboxes": record.inboxes if record else [],
+    }
+    return _tool_result(result, storage, client_id, mail_flag=False)
 
 
 @mcp.tool(
