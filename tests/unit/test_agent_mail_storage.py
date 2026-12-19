@@ -505,6 +505,29 @@ class TestTouchAgentPresence:
         )
         assert _raw_agent(storage, "ghost") is None
 
+    def test_checked_out_agent_is_not_revived(self, storage):  # noqa: F811
+        """An inbox call in flight when checkout lands must not undo it (#756)."""
+        _upsert(storage, listening="polling")
+        ended = NOW + timedelta(minutes=1)
+        storage.end_agent_session("ws-1", "amy", inboxes=["for:amy"], now=ended)
+        before = _raw_agent(storage)
+        later = ended + timedelta(seconds=20)
+        storage.touch_agent_presence(
+            "ws-1",
+            "amy",
+            listening="polling",
+            presence_until=later + timedelta(minutes=2),
+            now=later,
+        )
+        assert _raw_agent(storage) == before
+        record = storage.get_agent("ws-1", "amy")
+        assert record is not None
+        assert record.presence_until == ended
+        assert record.last_seen == ended
+        assert record.ended_at == ended
+        assert record.listening == "none"
+        assert int(_raw_agent(storage)["ttl"]) == int(ended.timestamp()) + AGENT_STALE_SECONDS
+
     def test_other_client_errors_reraised(self, storage, monkeypatch):  # noqa: F811
         table = MagicMock()
         table.update_item.side_effect = _client_error("ProvisionedThroughputExceededException")
@@ -852,6 +875,22 @@ class TestUnbindClientAgent:
         assert _raw_binding(storage) is None
 
 
+def _old_lambda_bind(storage: HiveStorage, name: str, client_id: str = "client-x") -> None:  # noqa: F811
+    """What a pre-#756 Lambda still running mid-deploy writes for a check-in."""
+    now = datetime.now(timezone.utc) + timedelta(microseconds=1)
+    storage.table.update_item(
+        Key=_binding_key(client_id),
+        UpdateExpression="ADD agents :name SET workspace_id = :ws, updated_at = :now, #ttl = :ttl",
+        ExpressionAttributeNames={"#ttl": "ttl"},
+        ExpressionAttributeValues={
+            ":name": {name},
+            ":ws": "ws-1",
+            ":now": now.isoformat(),
+            ":ttl": int(now.timestamp()) + 30 * 86400,
+        },
+    )
+
+
 class TestBindingConcurrency:
     def test_lost_race_rereads_and_keeps_both_names(self, storage, monkeypatch):  # noqa: F811
         storage.bind_client_agent("client-x", "ws-1", "amy")
@@ -923,6 +962,76 @@ class TestBindingConcurrency:
         assert len(reads) == 2
         monkeypatch.setattr(storage.table, "get_item", real_get)
         assert storage.get_client_agents("client-x") == ("ws-1", ["cat", "bob", "amy"])
+
+    @pytest.mark.parametrize("versioned", [True, False])
+    def test_old_lambda_write_between_read_and_put_is_kept(
+        self,
+        storage,  # noqa: F811
+        monkeypatch,
+        versioned,
+    ):
+        """Mid-deploy, an old Lambda's ``ADD agents`` leaves ``version`` alone
+        but always sets ``updated_at``; the rewrite must notice and retry."""
+        if versioned:
+            storage.bind_client_agent("client-x", "ws-1", "amy")
+        else:
+            storage.table.put_item(
+                Item={
+                    **_binding_key(),
+                    "workspace_id": "ws-1",
+                    "agents": {"amy"},
+                    "updated_at": _ago(minutes=5),
+                }
+            )
+        real_get = storage.table.get_item
+        real_put = storage.table.put_item
+        reads: list[int] = []
+        puts: list[str] = []
+
+        def get_item(**kwargs: Any) -> Any:
+            reads.append(1)
+            resp = real_get(**kwargs)
+            if len(reads) == 1:
+                _old_lambda_bind(storage, "old-code")  # lands after this read
+            return resp
+
+        def put_item(**kwargs: Any) -> Any:
+            try:
+                result = real_put(**kwargs)
+            except ClientError as exc:
+                puts.append(exc.response["Error"]["Code"])
+                raise
+            puts.append("ok")
+            return result
+
+        monkeypatch.setattr(storage.table, "get_item", get_item)
+        monkeypatch.setattr(storage.table, "put_item", put_item)
+        storage.bind_client_agent("client-x", "ws-1", "new-code")
+        assert puts == ["ConditionalCheckFailedException", "ok"]
+        assert len(reads) == 2
+        monkeypatch.setattr(storage.table, "get_item", real_get)
+        binding = storage.get_client_agents("client-x")
+        assert binding is not None
+        assert binding[1][0] == "new-code"
+        assert set(binding[1]) == {"new-code", "old-code", "amy"}
+        raw = _raw_binding(storage)
+        assert raw is not None
+        assert "agents" not in raw
+
+    def test_item_without_updated_at_still_writes(self, storage):  # noqa: F811
+        storage.table.put_item(
+            Item={
+                **_binding_key(),
+                "workspace_id": "ws-1",
+                "checkins": {"amy": _ago(minutes=1)},
+                "version": 4,
+            }
+        )
+        storage.bind_client_agent("client-x", "ws-1", "bob")
+        assert storage.get_client_agents("client-x") == ("ws-1", ["bob", "amy"])
+        raw = _raw_binding(storage)
+        assert raw is not None
+        assert int(raw["version"]) == 5
 
     def test_last_attempt_is_unconditional(self, storage, monkeypatch):  # noqa: F811
         table = MagicMock()
