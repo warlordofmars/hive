@@ -711,6 +711,15 @@ class TestClientAgentBinding:
         # The binding expires a week after the last check-in.
         assert int(raw["ttl"]) == int(updated.timestamp()) + AGENT_STALE_SECONDS
 
+    def test_read_consistency_is_opt_in(self, storage, monkeypatch):  # noqa: F811
+        table = MagicMock()
+        table.get_item.return_value = {}
+        monkeypatch.setattr(storage, "table", table)
+        assert storage.get_client_agents("client-x") is None
+        assert table.get_item.call_args.kwargs["ConsistentRead"] is False
+        assert storage.get_client_agents("client-x", consistent=True) is None
+        assert table.get_item.call_args.kwargs["ConsistentRead"] is True
+
     def test_bindings_are_per_client(self, storage):  # noqa: F811
         storage.bind_client_agent("client-x", "ws-1", "amy")
         storage.bind_client_agent("client-y", "ws-2", "bob")

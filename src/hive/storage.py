@@ -931,13 +931,19 @@ class HiveStorage:
             f"{_BINDING_WRITE_ATTEMPTS} attempts"
         )
 
-    def get_client_agents(self, client_id: str) -> tuple[str, list[str]] | None:
+    def get_client_agents(
+        self, client_id: str, *, consistent: bool = False
+    ) -> tuple[str, list[str]] | None:
         """``(workspace_id, agent names)`` bound to ``client_id``, or ``None``.
 
         Names come most recently checked in first. Names not checked in for
         ``AGENT_STALE_SECONDS`` are left out even before a write prunes them.
+        Ownership checks pass ``consistent=True`` so a check-in or checkout
+        that just happened is seen; the mail flag reads eventually consistently.
         """
-        resp = self.table.get_item(Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"})
+        resp = self.table.get_item(
+            Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"}, ConsistentRead=consistent
+        )
         item = resp.get("Item")
         if not item:
             return None

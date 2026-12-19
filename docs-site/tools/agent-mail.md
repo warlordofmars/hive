@@ -127,7 +127,7 @@ To ask another agent something and wait for the answer:
 
 ## checkout
 
-End your check-in when your session is over. Call it once, at the end of a session that checked in under a name of its own (see [One name per session](#one-name-per-session)).
+End your check-in when your session is over. Call it once, at the end of a session that checked in under a name of its own (see [One name per session](#one-name-per-session)). Don't call it for a name that several live sessions share: checkout ends the name for all of them.
 
 ### Parameters
 

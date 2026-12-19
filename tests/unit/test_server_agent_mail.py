@@ -483,6 +483,19 @@ class TestInboxValidation:
         with pytest.raises(ToolError, match="hasn't checked in as 'me'"):
             await _inbox(other, "me")
 
+    async def test_ownership_check_reads_consistently(self, env):
+        """inbox (non-peek) and checkout must see a check-in made just before."""
+        from hive.storage import HiveStorage
+
+        _, ctx = env.connect()
+        await _checkin(ctx)
+        real = HiveStorage.get_client_agents
+        with patch.object(HiveStorage, "get_client_agents", autospec=True, side_effect=real) as spy:
+            await _inbox(ctx)
+            await _checkout(ctx)
+        assert spy.call_count == 2
+        assert all(c.kwargs.get("consistent") is True for c in spy.call_args_list)
+
     async def test_binding_in_other_workspace_cannot_consume(self, env):
         _, owner = env.connect("owner")
         await _checkin(owner)
@@ -1216,6 +1229,20 @@ class TestMailFlag:
         env.send("hi")
         (summary,) = (await ping(ctx=ctx)).meta["hive"]["mail"]
         assert summary == {**summary, "agent": "me", "unread": 1}
+
+    async def test_reads_binding_eventually_consistently(self, env):
+        """The flag rides on every tool result; a moment-stale binding is fine."""
+        from hive.server import ping
+        from hive.storage import HiveStorage
+
+        _, ctx = env.connect()
+        await _checkin(ctx)
+        real = HiveStorage.get_client_agents
+        with patch.object(HiveStorage, "get_client_agents", autospec=True, side_effect=real) as spy:
+            result = await ping(ctx=ctx)
+        assert result.meta["hive"]["mail"][0]["agent"] == "me"
+        assert spy.call_count == 1
+        assert spy.call_args.kwargs.get("consistent", False) is False
 
     async def test_lookup_failure_never_fails_the_tool(self, env, monkeypatch):
         from hive.server import ping
