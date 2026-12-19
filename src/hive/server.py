@@ -489,6 +489,8 @@ def _mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[str, Any]
 
 
 def _compute_mail_summaries(storage: HiveStorage, client_id: str) -> list[dict[str, Any]] | None:
+    # Eventually consistent on purpose: this runs on every tool result, and a
+    # flag a moment stale is harmless.
     binding = storage.get_client_agents(client_id)
     if binding is None:
         return None
@@ -1827,9 +1829,10 @@ def _client_bound_to(storage: HiveStorage, client_id: str, workspace_id: str, na
     """Whether this connection checked in as ``name`` in ``workspace_id``.
 
     Only such a connection may consume the agent's mail or check it out.
-    A ``checkout`` or a week without a check-in ends the binding.
+    A ``checkout`` or a week without a check-in ends the binding. Reads
+    consistently, so a check-in or checkout made just before is seen.
     """
-    binding = storage.get_client_agents(client_id)
+    binding = storage.get_client_agents(client_id, consistent=True)
     return binding is not None and binding[0] == workspace_id and name in binding[1]
 
 
