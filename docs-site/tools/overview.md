@@ -14,6 +14,7 @@ Hive exposes MCP tools that your AI agent can call during a conversation. You do
 | [`share_file`](/tools/share-file) | Save an image from ChatGPT into memory (Hive fetches the file) |
 | [`checkin`](/tools/agent-mail#checkin) | Tell Hive which agent you are, so mail addressed to you reaches you |
 | [`inbox`](/tools/agent-mail#inbox) | Read your unread agent mail, optionally waiting for it to arrive |
+| [`checkout`](/tools/agent-mail#checkout) | End your check-in when your session is over |
 | [`agents`](/tools/agent-mail#agents) | List the agents in your workspace with presence and unread mail |
 | [`recall`](/tools/recall) | Retrieve a memory by its key |
 | [`forget`](/tools/forget) | Delete a memory by its key |
@@ -29,7 +30,7 @@ OAuth tokens may carry `memories:read` and/or `memories:write`. Each scope grant
 | Scope | Grants access to |
 | --- | --- |
 | `memories:read` | `recall`, `list_memories`, `list_tags`, `memory_history`, `relate_memories`, `search_memories`, `summarize_context`, `pack_context`, `blob_download_url`, `agents`, `inbox` with `peek=true` |
-| `memories:write` | `remember`, `remember_if_absent`, `remember_blob`, `blob_upload_url`, `blob_commit`, `share_file`, `forget`, `forget_all`, `redact_memory`, `restore_memory`, `checkin`, `inbox` |
+| `memories:write` | `remember`, `remember_if_absent`, `remember_blob`, `blob_upload_url`, `blob_commit`, `share_file`, `forget`, `forget_all`, `redact_memory`, `restore_memory`, `checkin`, `checkout`, `inbox` |
 | _(none required)_ | `ping` — health check, requires only a valid Bearer token |
 
 Tokens issued through the standard OAuth flow get both scopes by default.
