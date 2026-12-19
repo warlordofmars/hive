@@ -33,6 +33,7 @@ from hive.mail import (
     scan_unread,
 )
 from hive.models import AgentRecord, Memory
+from hive.storage import AGENT_STALE_SECONDS, AGENT_TTL_SECONDS
 from tests.unit.test_server import _body, _create_table, _make_ctx
 
 _TABLE = "hive-unit-server"
@@ -193,10 +194,30 @@ async def _inbox(ctx, agent: str = "me", **kwargs) -> dict[str, Any]:
     return _body(await inbox(agent, ctx=ctx, **kwargs))
 
 
-async def _agents(ctx) -> dict[str, Any]:
+async def _agents(ctx, **kwargs) -> dict[str, Any]:
     from hive.server import agents
 
-    return _body(await agents(ctx=ctx))
+    return _body(await agents(ctx=ctx, **kwargs))
+
+
+async def _checkout(ctx, agent: str = "me") -> dict[str, Any]:
+    from hive.server import checkout
+
+    return _body(await checkout(agent, ctx=ctx))
+
+
+def _raw_binding(env: MailEnv, client_id: str) -> dict[str, Any] | None:
+    return env.storage.table.get_item(Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"}).get(
+        "Item"
+    )
+
+
+def _raw_agent(env: MailEnv, name: str = "me") -> dict[str, Any]:
+    item = env.storage.table.get_item(
+        Key={"PK": f"AGENTS#{env.workspace_id}", "SK": f"AGENT#{name}"}
+    ).get("Item")
+    assert item is not None
+    return item
 
 
 def _keys(body: dict[str, Any]) -> list[str]:
@@ -271,6 +292,30 @@ class TestCheckin:
         body = await _checkin(ctx, inboxes=[])
         assert body["inboxes"] == ["for:me"]
 
+    async def test_empty_inboxes_list_resets_to_own_inbox(self, env):
+        _, ctx = env.connect()
+        await _checkin(ctx, inboxes=["for:me", "for:team"])
+        # Omitted: the current inboxes are kept.
+        assert (await _checkin(ctx))["inboxes"] == ["for:me", "for:team"]
+        # An explicit empty list: only the agent's own inbox.
+        assert (await _checkin(ctx, inboxes=[]))["inboxes"] == ["for:me"]
+        assert env.agent().inboxes == ["for:me"]
+
+    async def test_checkin_after_checkout_starts_a_new_session(self, env):
+        client_id, ctx = env.connect()
+        await _checkin(ctx, inboxes=["for:me", "for:team"])
+        await _checkout(ctx)
+        assert env.agent().ended_at is not None
+        before = int(datetime.now(timezone.utc).timestamp())
+        body = await _checkin(ctx, inboxes=["for:me", "for:team"], listening="push")
+        assert body["inboxes"] == ["for:me", "for:team"]
+        assert body["listening"] == "push"
+        record = env.agent()
+        assert record.ended_at is None
+        assert record.is_live
+        assert int(_raw_agent(env)["ttl"]) >= before + AGENT_TTL_SECONDS
+        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["me"])
+
     async def test_explicit_profile_fields(self, env):
         _, ctx = env.connect()
         body = await _checkin(
@@ -318,8 +363,11 @@ class TestCheckin:
         client_id, ctx = env.connect()
         await _checkin(ctx, "me")
         assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["me"])
-        await _checkin(ctx, "helper")
-        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["helper", "me"])
+        await _checkin(ctx, "zed")
+        # Most recently checked in first.
+        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["zed", "me"])
+        await _checkin(ctx, "me")
+        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["me", "zed"])
 
     async def test_reports_unread_summary(self, env):
         _, ctx = env.connect()
@@ -705,8 +753,9 @@ class TestAgents:
     async def test_sorted_by_last_seen_with_presence(self, env, metric):
         await self._seed(env)
         _, ctx = env.connect("viewer", scope="memories:read")
-        body = await _agents(ctx)
+        body = await _agents(ctx, include_gone=True)
         assert body["count"] == 4
+        assert body["hidden"] == 0
         listed = body["agents"]
         assert [a["agent"] for a in listed] == ["bob", "amy", "cat", "dan"]
         bob, amy, cat, dan = listed
@@ -724,25 +773,217 @@ class TestAgents:
         assert dan["last_seen"] is None
         assert dan["presence_until"] is None
         assert dan["live"] is False
+        assert [a["ended_at"] for a in listed] == [None, None, None, None]
         metric.assert_any_await("ToolInvocations", operation="agents")
 
     async def test_unread_counted_only_for_most_recent(self, env, monkeypatch):
         monkeypatch.setattr("hive.server.AGENTS_WITH_COUNTS", 1)
         await self._seed(env)
         _, ctx = env.connect("viewer")
-        listed = (await _agents(ctx))["agents"]
+        listed = (await _agents(ctx, include_gone=True))["agents"]
         assert listed[0]["agent"] == "bob"
         assert listed[0]["unread"] == 2
         assert [a["unread"] for a in listed[1:]] == [None, None, None]
 
     async def test_empty_workspace(self, env):
         _, ctx = env.connect()
-        assert await _agents(ctx) == {"agents": [], "count": 0}
+        assert await _agents(ctx) == {"agents": [], "count": 0, "hidden": 0}
+
+    async def test_hides_gone_agents_by_default(self, env):
+        await self._seed(env)
+        _, ctx = env.connect("seeder-2")
+        now = datetime.now(timezone.utc)
+        week = timedelta(days=7)
+        # Not seen for over a week and not live: gone.
+        await _checkin(ctx, "eve")
+        env.set_presence("eve", until=now - week, last_seen=now - week - timedelta(minutes=1))
+        # Just inside the cutoff: still listed.
+        await _checkin(ctx, "gus")
+        env.set_presence(
+            "gus", until=now - timedelta(days=6), last_seen=now - week + timedelta(minutes=5)
+        )
+        # Live agents are always listed, however long ago they were seen.
+        await _checkin(ctx, "fay")
+        env.set_presence(
+            "fay", until=now + timedelta(minutes=5), last_seen=now - week - timedelta(days=1)
+        )
+        # Checked out: gone at once.
+        await _checkin(ctx, "hal")
+        await _checkout(ctx, "hal")
+        body = await _agents(ctx)
+        assert [a["agent"] for a in body["agents"]] == ["bob", "amy", "cat", "gus", "fay"]
+        # dan (never seen), eve (stale) and hal (checked out).
+        assert body["hidden"] == 3
+        assert body["count"] == 5
+        everyone = await _agents(ctx, include_gone=True)
+        assert everyone["hidden"] == 0
+        assert {a["agent"] for a in everyone["agents"]} == {
+            "amy",
+            "bob",
+            "cat",
+            "dan",
+            "eve",
+            "fay",
+            "gus",
+            "hal",
+        }
+        hal = next(a for a in everyone["agents"] if a["agent"] == "hal")
+        assert hal["ended_at"] is not None
+        assert hal["live"] is False
+        assert hal["inboxes"] == ["for:hal"]
+
+    async def test_hidden_agents_take_no_unread_count_slot(self, env, monkeypatch):
+        monkeypatch.setattr("hive.server.AGENTS_WITH_COUNTS", 1)
+        await self._seed(env)
+        _, ctx = env.connect("seeder-2")
+        # The most recently seen agent, but checked out.
+        await _checkin(ctx, "hal")
+        await _checkout(ctx, "hal")
+        listed = (await _agents(ctx))["agents"]
+        assert listed[0]["agent"] == "bob"
+        assert listed[0]["unread"] == 2
 
     async def test_requires_workspace(self, env):
         _, ctx = env.connect(owner="ghost")
         with pytest.raises(ToolError, match="needs a workspace"):
             await _agents(ctx)
+
+
+# ---------------------------------------------------------------------------
+# checkout
+# ---------------------------------------------------------------------------
+
+
+class TestCheckout:
+    async def test_ends_session_and_keeps_read_state(self, env, metric):
+        client_id, ctx = env.connect()
+        await _checkin(ctx, inboxes=["for:me", "for:team"], listening="push", status="busy")
+        env.send("m1", to="team")
+        assert _keys(await _inbox(ctx)) == ["m1"]
+        env.send("m2", to="team")
+        read = env.agent()
+        before = datetime.now(timezone.utc)
+        body = await _checkout(ctx)
+        after = datetime.now(timezone.utc)
+        assert set(body) == {"agent", "ended_at", "inboxes"}
+        assert body["agent"] == "me"
+        assert body["inboxes"] == ["for:me"]
+        ended = datetime.fromisoformat(body["ended_at"])
+        assert before <= ended <= after
+        record = env.agent()
+        assert record.ended_at == ended
+        assert record.presence_until == ended
+        assert record.last_seen == ended
+        assert record.is_live is False
+        assert record.listening == "none"
+        assert record.inboxes == ["for:me"]
+        assert record.status == "busy"
+        # Read state untouched.
+        assert record.floors == read.floors
+        assert record.delivered == read.delivered
+        assert record.read_version == read.read_version
+        # The record now expires a week after the checkout, not 30 days.
+        assert int(_raw_agent(env)["ttl"]) == int(ended.timestamp()) + AGENT_STALE_SECONDS
+        # The connection is no longer bound to the name.
+        assert env.storage.get_client_agents(client_id) is None
+        metric.assert_any_await("ToolInvocations", operation="checkout")
+        # Role mail no longer counts as unread for the ended session.
+        _, viewer = env.connect("viewer")
+        (listed,) = (await _agents(viewer, include_gone=True))["agents"]
+        assert listed["unread"] == 0
+
+    async def test_keeps_other_names_bound_and_flagged(self, env):
+        from hive.server import ping
+
+        client_id, ctx = env.connect()
+        await _checkin(ctx, "chat-a", inboxes=["for:chat-a", "for:chat"])
+        await _checkin(ctx, "chat-b", inboxes=["for:chat-b", "for:chat"])
+        env.send("role-mail", to="chat")
+        flagged = [s["agent"] for s in (await ping(ctx=ctx)).meta["hive"]["mail"]]
+        assert flagged == ["chat-b", "chat-a"]
+        await _checkout(ctx, "chat-a")
+        assert env.storage.get_client_agents(client_id) == (env.workspace_id, ["chat-b"])
+        # The checkout dropped the cached flag: the ended name is gone at once.
+        (summary,) = (await ping(ctx=ctx)).meta["hive"]["mail"]
+        assert summary["agent"] == "chat-b"
+        assert summary["unread"] == 1
+
+    async def test_unbound_connection_cannot_check_out(self, env, metric):
+        _, owner = env.connect("owner")
+        await _checkin(owner)
+        _, stranger = env.connect("stranger")
+        with pytest.raises(ToolError, match="This connection isn't checked in as 'me'"):
+            await _checkout(stranger)
+        assert _tool_errors(metric, "checkout") == 1
+        record = env.agent()
+        assert record.ended_at is None
+        assert record.is_live
+
+    async def test_second_checkout_is_an_error_and_changes_nothing(self, env):
+        _, ctx = env.connect()
+        await _checkin(ctx)
+        await _checkout(ctx)
+        first = env.agent()
+        with pytest.raises(ToolError, match="or it already checked out"):
+            await _checkout(ctx)
+        assert env.agent() == first
+
+    async def test_binding_in_other_workspace_cannot_check_out(self, env):
+        _, owner = env.connect("owner")
+        await _checkin(owner)
+        other_id, other = env.connect("other")
+        env.storage.bind_client_agent(other_id, "some-other-workspace", "me")
+        with pytest.raises(ToolError, match="isn't checked in as 'me'"):
+            await _checkout(other)
+        assert env.agent().ended_at is None
+
+    async def test_bad_agent_name(self, env, metric):
+        _, ctx = env.connect()
+        with pytest.raises(ToolError, match="agent must be 1-64 characters"):
+            await _checkout(ctx, "Bad Name")
+        assert _tool_errors(metric, "checkout") == 1
+
+    async def test_record_already_expired_still_unbinds(self, env):
+        client_id, ctx = env.connect()
+        await _checkin(ctx)
+        env.storage.table.delete_item(Key={"PK": f"AGENTS#{env.workspace_id}", "SK": "AGENT#me"})
+        body = await _checkout(ctx)
+        assert body["inboxes"] == []
+        assert env.storage.get_client_agents(client_id) is None
+        # Checkout never creates a record.
+        assert env.storage.get_agent(env.workspace_id, "me") is None
+
+    async def test_inbox_after_checkout_needs_a_new_checkin(self, env):
+        _, ctx = env.connect()
+        await _checkin(ctx)
+        env.send("m1")
+        await _checkout(ctx)
+        with pytest.raises(ToolError, match="hasn't checked in as 'me'"):
+            await _inbox(ctx)
+        # Unread mail is left as it is.
+        assert _keys(await _inbox(ctx, peek=True)) == ["m1"]
+        await _checkin(ctx)
+        assert _keys(await _inbox(ctx)) == ["m1"]
+
+    async def test_requires_workspace(self, env):
+        _, ctx = env.connect(owner="ghost")
+        with pytest.raises(ToolError, match="needs a workspace"):
+            await _checkout(ctx)
+
+    async def test_requires_write_scope(self, env):
+        _, ctx = env.connect(scope="memories:read")
+        with pytest.raises(ToolError, match="Insufficient scope"):
+            await _checkout(ctx)
+
+    async def test_title_and_annotations(self):
+        from hive.server import mcp
+
+        tool = await mcp.get_tool("checkout")
+        assert tool.title == "Check out"
+        assert tool.annotations.readOnlyHint is False
+        assert tool.annotations.destructiveHint is False
+        assert tool.annotations.idempotentHint is True
+        assert tool.annotations.openWorldHint is False
 
 
 # ---------------------------------------------------------------------------
@@ -843,6 +1084,79 @@ class TestMailFlag:
         assert names == ["agent5", "agent4", "agent3", "agent2"]
         # agent1's mail isn't among the reported (top-4) agents.
         assert len(result.content) == 1
+
+    async def test_most_recently_checked_in_of_many_names(self, env):
+        """#756 acceptance: 30 names whose alphabetical order differs from
+        their check-in order; the newest is past the first 25 by name."""
+        from hive.server import ping
+
+        _, ctx = env.connect()
+        order = [f"chat-{(i * 7 + 3) % 30:02d}" for i in range(30)]
+        assert sorted(order) != order
+        assert sorted(order).index(order[-1]) >= 25
+        for name in order:
+            await _checkin(ctx, name)
+        env.send("hi", to=order[-1])
+        result = await ping(ctx=ctx)
+        names = [s["agent"] for s in result.meta["hive"]["mail"]]
+        assert names == list(reversed(order[-4:]))
+        assert result.content[1].text.startswith(f"[Hive mail] {order[-1]} has 1 unread")
+
+    async def test_expired_names_never_take_a_slot(self, env):
+        """The 25 alphabetically-first names are the newest check-ins and
+        their records are gone; the flag still reports the older names."""
+        from hive.server import ping
+
+        _, ctx = env.connect()
+        older = [f"a{n:02d}" for n in range(25, 30)]
+        newer = [f"a{n:02d}" for n in range(25)]
+        for name in older + newer:
+            await _checkin(ctx, name)
+        for name in newer:
+            env.storage.table.delete_item(
+                Key={"PK": f"AGENTS#{env.workspace_id}", "SK": f"AGENT#{name}"}
+            )
+        env.send("hi", to="a29")
+        result = await ping(ctx=ctx)
+        names = [s["agent"] for s in result.meta["hive"]["mail"]]
+        assert names == ["a29", "a28", "a27", "a26"]
+        assert "a29 has 1 unread" in result.content[1].text
+
+    async def test_names_not_checked_in_for_a_week_are_dropped(self, env):
+        from hive.server import ping
+
+        client_id, ctx = env.connect()
+        await _checkin(ctx, "old")
+        await _checkin(ctx, "new")
+        item = _raw_binding(env, client_id)
+        assert item is not None
+        stale = datetime.now(timezone.utc) - timedelta(seconds=AGENT_STALE_SECONDS + 60)
+        item["checkins"]["old"] = stale.isoformat()
+        env.storage.table.put_item(Item=item)
+        env.send("hi", to="old")
+        result = await ping(ctx=ctx)
+        assert [s["agent"] for s in result.meta["hive"]["mail"]] == ["new"]
+        with pytest.raises(ToolError, match="hasn't checked in as 'old'"):
+            await _inbox(ctx, "old")
+
+    async def test_legacy_binding_still_flags(self, env):
+        """A binding written before #756 (a bare ``agents`` set) keeps working."""
+        from hive.server import ping
+
+        client_id, ctx = env.connect()
+        await _checkin(ctx, "me")
+        env.storage.table.put_item(
+            Item={
+                "PK": f"CLIENTAGENTS#{client_id}",
+                "SK": "META",
+                "workspace_id": env.workspace_id,
+                "agents": {"me"},
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        env.send("hi")
+        (summary,) = (await ping(ctx=ctx)).meta["hive"]["mail"]
+        assert summary == {**summary, "agent": "me", "unread": 1}
 
     async def test_lookup_failure_never_fails_the_tool(self, env, monkeypatch):
         from hive.server import ping

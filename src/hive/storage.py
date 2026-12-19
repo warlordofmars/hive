@@ -63,6 +63,19 @@ API_KEY_CLIENT_PREFIX = "apikey:"
 
 # Agent records (#734) expire this long after the agent was last seen.
 AGENT_TTL_SECONDS = 30 * 86400
+# A name that hasn't checked in for this long is dropped from its client's
+# binding and left out of agents() by default; a checked-out agent's record
+# expires this long after the checkout (#756).
+AGENT_STALE_SECONDS = 7 * 86400
+# Most names one client binding keeps (most recent first), so a client that
+# checks in under a new name per session stays far below DynamoDB's 400 KB
+# item limit.
+MAX_BOUND_AGENTS = 200
+# Attempts at an optimistic-locked binding rewrite. Each lost race means
+# another writer succeeded, so up to this many concurrent check-ins on one
+# client all land. The last attempt is unconditional, so a check-in never
+# fails because of contention.
+_BINDING_WRITE_ATTEMPTS = 10
 
 # How long a blob_commit holds its reservation claim (#718); comfortably
 # longer than the 30 s Lambda timeout so a crashed commit frees itself.
@@ -147,6 +160,52 @@ def _workspace_filter_passes(
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _binding_checkins(item: dict[str, Any]) -> dict[str, str]:
+    """``{agent name: last check-in}`` of a client binding item (#756).
+
+    Items written before #756 hold only an ``agents`` string set with no
+    per-name time. Those names count as checked in at the item's
+    ``updated_at``, the latest any of them can have checked in, so they rank
+    below every newer check-in and age out with the same cutoff.
+    """
+    checkins = {str(k): str(v) for k, v in (item.get("checkins") or {}).items()}
+    legacy_at = str(item.get("updated_at") or "")
+    for raw in item.get("agents") or ():
+        name = str(raw)
+        if name not in checkins or legacy_at > checkins[name]:
+            checkins[name] = legacy_at
+    return checkins
+
+
+def _binding_unchanged(item: dict[str, Any] | None) -> Any:
+    """Condition that the binding item is still exactly as ``item`` read it.
+
+    ``version`` catches new-code writers. ``updated_at`` catches pre-#756
+    writers still running mid-deploy, which ``ADD agents`` and ``SET
+    updated_at`` without touching ``version``.
+    """
+    if item is None:
+        return Attr("PK").not_exists()
+    same_version: Any = (
+        Attr("version").eq(item["version"]) if "version" in item else Attr("version").not_exists()
+    )
+    if "updated_at" in item:
+        return same_version & Attr("updated_at").eq(item["updated_at"])
+    return same_version & Attr("updated_at").not_exists()
+
+
+def _fresh_checkins(checkins: dict[str, str], now: datetime) -> list[tuple[str, str]]:
+    """``(name, checked_in_at)`` pairs still within ``AGENT_STALE_SECONDS``.
+
+    Most recent first (ties by name), at most ``MAX_BOUND_AGENTS``. Times are
+    UTC ISO 8601 strings, which sort in time order.
+    """
+    cutoff = (now - timedelta(seconds=AGENT_STALE_SECONDS)).isoformat()
+    fresh = sorted((pair for pair in checkins.items() if pair[1] >= cutoff), key=lambda p: p[0])
+    fresh.sort(key=lambda p: p[1], reverse=True)
+    return fresh[:MAX_BOUND_AGENTS]
 
 
 def _parse_claim_timestamp(raw: Any) -> datetime:
@@ -606,6 +665,7 @@ class HiveStorage:
         Targeted ``SET``s only — read state (floors, delivered) is never
         touched here, so a check-in can't undo a concurrent ``inbox`` read.
         A new agent starts with ``default_inboxes`` and ``listening=polling``.
+        Clears ``ended_at`` left by an earlier ``checkout``.
         """
         names: dict[str, str] = {"#ttl": "ttl", "#name": "name"}
         values: dict[str, Any] = {
@@ -647,7 +707,8 @@ class HiveStorage:
             names["#status"] = "status"
         resp = self.table.update_item(
             Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
-            UpdateExpression="SET " + ", ".join(sets),
+            # A check-in after a checkout starts a new session (#756).
+            UpdateExpression="SET " + ", ".join(sets) + " REMOVE ended_at",
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
             ReturnValues="ALL_NEW",
@@ -684,7 +745,12 @@ class HiveStorage:
         presence_until: datetime,
         now: datetime,
     ) -> None:
-        """Refresh ``last_seen``/presence after an ``inbox`` call (agent must exist)."""
+        """Refresh ``last_seen``/presence after an ``inbox`` call.
+
+        A silent no-op when the agent has no record, or has checked out
+        (#756): an ``inbox`` call still in flight when a ``checkout`` lands
+        must not revive the ended session's presence or its shorter TTL.
+        """
         sets = ["last_seen = :now", "updated_at = :now", "presence_until = :until", "#ttl = :ttl"]
         values: dict[str, Any] = {
             ":now": now.isoformat(),
@@ -698,13 +764,47 @@ class HiveStorage:
             self.table.update_item(
                 Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
                 UpdateExpression="SET " + ", ".join(sets),
-                ConditionExpression=Attr("PK").exists(),
+                ConditionExpression=Attr("PK").exists() & Attr("ended_at").not_exists(),
                 ExpressionAttributeNames={"#ttl": "ttl"},
                 ExpressionAttributeValues=values,
             )
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
+
+    def end_agent_session(
+        self, workspace_id: str, name: str, *, inboxes: list[str], now: datetime
+    ) -> AgentRecord | None:
+        """End an agent's session (``checkout``, #756); ``None`` if it has no record.
+
+        Presence ends now, listening becomes ``none`` and the agent reads only
+        ``inboxes`` (its own), so a shared role inbox stops counting as unread
+        for a session that is over. The record expires ``AGENT_STALE_SECONDS``
+        from now instead of 30 days after it was last seen. Read state
+        (floors, delivered) is left as it is.
+        """
+        try:
+            resp = self.table.update_item(
+                Key={"PK": f"AGENTS#{workspace_id}", "SK": f"AGENT#{name}"},
+                UpdateExpression=(
+                    "SET presence_until = :now, listening = :none, inboxes = :inboxes, "
+                    "last_seen = :now, updated_at = :now, ended_at = :now, #ttl = :ttl"
+                ),
+                ConditionExpression=Attr("PK").exists(),
+                ExpressionAttributeNames={"#ttl": "ttl"},
+                ExpressionAttributeValues={
+                    ":now": now.isoformat(),
+                    ":none": "none",
+                    ":inboxes": inboxes,
+                    ":ttl": int(now.timestamp()) + AGENT_STALE_SECONDS,
+                },
+                ReturnValues="ALL_NEW",
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return None
+            raise
+        return AgentRecord.from_dynamo(resp["Attributes"])  # type: ignore[arg-type]
 
     def save_agent_read_state(
         self,
@@ -750,31 +850,87 @@ class HiveStorage:
         return records[:max_items]
 
     def bind_client_agent(self, client_id: str, workspace_id: str, name: str) -> None:
-        """Remember that ``client_id`` speaks as agent ``name`` (for the mail flag).
+        """Record that ``client_id`` checked in as agent ``name`` just now.
 
-        Several Claude Code sessions can share one OAuth client, so a client
-        holds a small set of agent names. The binding expires after 30 days
-        without a check-in.
+        The binding drives the mail flag and the ``inbox`` / ``checkout``
+        ownership check (#734). Several sessions can share one OAuth client
+        (every claude.ai chat does, often each under its own name), so the
+        binding keeps ``{name: last check-in}`` per name (#756). Each write
+        drops names not checked in for ``AGENT_STALE_SECONDS`` and keeps at
+        most ``MAX_BOUND_AGENTS``; the item itself expires that long after
+        the last write. Checking in under another workspace than the one
+        bound starts a new set of names.
         """
-        self.table.update_item(
-            Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"},
-            UpdateExpression="ADD agents :name SET workspace_id = :ws, updated_at = :now, #ttl = :ttl",
-            ExpressionAttributeNames={"#ttl": "ttl"},
-            ExpressionAttributeValues={
-                ":name": {name},
-                ":ws": workspace_id,
-                ":now": _now().isoformat(),
-                ":ttl": int(_now().timestamp()) + 30 * 86400,
-            },
-        )
+        self._rewrite_client_binding(client_id, workspace_id=workspace_id, add=name)
+
+    def unbind_client_agent(self, client_id: str, name: str) -> None:
+        """Drop ``name`` from ``client_id``'s binding (``checkout``, #756)."""
+        self._rewrite_client_binding(client_id, remove=name)
+
+    def _rewrite_client_binding(
+        self,
+        client_id: str,
+        *,
+        workspace_id: str | None = None,
+        add: str | None = None,
+        remove: str | None = None,
+    ) -> None:
+        """Read-modify-write a client binding under an optimistic ``version`` lock.
+
+        Every rewrite moves a pre-#756 item (an ``agents`` string set) to the
+        ``checkins`` map and prunes stale names. A write that loses a race
+        re-reads and tries again; the last attempt writes unconditionally.
+        """
+        key = {"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"}
+        # The last attempt is unconditional: it returns or raises, never falls through.
+        for attempt in range(_BINDING_WRITE_ATTEMPTS):  # pragma: no branch
+            item = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
+            if item is None and add is None:
+                return  # nothing bound, nothing to remove
+            bound_ws = str(item["workspace_id"]) if item else None
+            target_ws = workspace_id or bound_ws
+            checkins = _binding_checkins(item) if item and bound_ws == target_ws else {}
+            if remove is not None:
+                if add is None and remove not in checkins:
+                    return  # not bound to that name: nothing to write
+                checkins.pop(remove, None)
+            now = _now()
+            if add is not None:
+                checkins[add] = now.isoformat()
+            version = int(item.get("version", 0)) if item else 0
+            kwargs: dict[str, Any] = {
+                "Item": {
+                    **key,
+                    "workspace_id": target_ws,
+                    "checkins": dict(_fresh_checkins(checkins, now)),
+                    "version": version + 1,
+                    "updated_at": now.isoformat(),
+                    "ttl": int(now.timestamp()) + AGENT_STALE_SECONDS,
+                }
+            }
+            if attempt < _BINDING_WRITE_ATTEMPTS - 1:
+                kwargs["ConditionExpression"] = _binding_unchanged(item)
+            try:
+                self.table.put_item(**kwargs)
+                return
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
 
     def get_client_agents(self, client_id: str) -> tuple[str, list[str]] | None:
-        """``(workspace_id, agent names)`` bound to ``client_id``, or ``None``."""
+        """``(workspace_id, agent names)`` bound to ``client_id``, or ``None``.
+
+        Names come most recently checked in first. Names not checked in for
+        ``AGENT_STALE_SECONDS`` are left out even before a write prunes them.
+        """
         resp = self.table.get_item(Key={"PK": f"CLIENTAGENTS#{client_id}", "SK": "META"})
         item = resp.get("Item")
-        if not item or not item.get("agents"):
+        if not item:
             return None
-        return str(item["workspace_id"]), sorted(str(a) for a in item["agents"])
+        fresh = _fresh_checkins(_binding_checkins(item), _now())
+        if not fresh:
+            return None
+        return str(item["workspace_id"]), [name for name, _ in fresh]
 
     # ------------------------------------------------------------------
     # Blob upload reservations (#718)

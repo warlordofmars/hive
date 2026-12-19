@@ -8,6 +8,37 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 _Changes accumulated on `development` since v0.32.0. Will be rolled into the next release._
 
+### Added
+
+#### MCP
+
+- **`checkout(agent)` ends a session's check-in.** A session that checked in
+  under its own name can now end cleanly: its presence ends, its inboxes go
+  back to just `for:<agent>` (so a shared role inbox stops counting as unread
+  for a chat that is over), the calling client is unbound from the name, and
+  the agent record expires 7 days later instead of 30. Read state is kept, and
+  a later `checkin` starts a new session. (#756)
+- **`agents(include_gone=...)`.** `agents()` now leaves out agents that
+  checked out or haven't been seen for 7 days, and reports how many it left
+  out as `hidden`; pass `include_gone=true` to list them all. Live agents are
+  always listed. (#756)
+
+### Fixed
+
+#### MCP
+
+- **The mail flag follows a client's newest sessions.** A client shared by
+  many sessions (every claude.ai chat, often each under its own name) now
+  keeps the time of each name's last check-in, and the mail flag reports the
+  four names it checked in as most recently instead of the first 25
+  alphabetically. Names whose agent record has expired no longer take a
+  place, so the flag can't go silent once the oldest names expire. Names that
+  haven't checked in for 7 days are dropped from the binding (at most 200 are
+  kept), and existing bindings migrate on their next write. (#756)
+- **`checkin(inboxes=[])` resets to your own inbox.** An explicit empty list
+  used to be ignored and kept the existing inboxes; it now means just
+  `for:<agent>`. Omitting `inboxes` still keeps them. (#756)
+
 ## v0.32.0 — 2026-12-17
 
 A marketing release that rebuilds the homepage around a single goal: getting
