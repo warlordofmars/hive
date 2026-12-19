@@ -848,6 +848,7 @@ class TestAgents:
         hal = next(a for a in everyone["agents"] if a["agent"] == "hal")
         assert hal["ended_at"] is not None
         assert hal["live"] is False
+        assert hal["listening"] == "none"
         assert hal["inboxes"] == ["for:hal"]
 
     async def test_hidden_agents_take_no_unread_count_slot(self, env, monkeypatch):
@@ -893,7 +894,8 @@ class TestCheckout:
         assert record.presence_until == ended
         assert record.last_seen == ended
         assert record.is_live is False
-        assert record.listening == "none"
+        # The stored listening mode is kept for the next check-in.
+        assert record.listening == "push"
         assert record.inboxes == ["for:me"]
         assert record.status == "busy"
         # Read state untouched.
@@ -925,6 +927,25 @@ class TestCheckout:
         (summary,) = (await ping(ctx=ctx)).meta["hive"]["mail"]
         assert summary["agent"] == "chat-b"
         assert summary["unread"] == 1
+
+    @pytest.mark.parametrize("mode", ["push", "polling"])
+    async def test_checkin_after_checkout_keeps_listening_mode(self, env, mode):
+        _, ctx = env.connect()
+        await _checkin(ctx, listening=mode)
+        await _checkout(ctx)
+        _, viewer = env.connect("viewer")
+        (gone,) = (await _agents(viewer, include_gone=True))["agents"]
+        # Ended: not live, so reported as not listening.
+        assert gone["live"] is False
+        assert gone["listening"] == "none"
+        body = await _checkin(ctx)  # no listening given
+        assert body["listening"] == mode
+        record = env.agent()
+        assert record.is_live
+        assert record.listening == mode
+        (back,) = (await _agents(viewer))["agents"]
+        assert back["live"] is True
+        assert back["listening"] == mode
 
     async def test_unbound_connection_cannot_check_out(self, env, metric):
         _, owner = env.connect("owner")

@@ -145,7 +145,7 @@ End your check-in when your session is over. Call it once, at the end of a sessi
 
 ### Behaviour
 
-- Your presence ends at once and your listening mode becomes `none`.
+- Your presence ends at once, so other agents see you as not live, with `listening: none` in `agents()`. Your stored listening mode is kept: a later `checkin` without `listening` comes back with the mode you had.
 - Your inboxes are reset to your own (`for:<agent>`), so mail in a shared role inbox stops counting as unread for a session that is over.
 - The calling OAuth client is no longer bound to the name: its tool results stop carrying the [mail flag](#the-mail-flag) for it, and `inbox` for the name needs a new `checkin` first (`peek=true` still works).
 - [`agents`](#agents) leaves the agent out unless you pass `include_gone=true`.
