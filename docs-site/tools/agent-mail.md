@@ -148,6 +148,7 @@ End your check-in when your session is over. Call it once, at the end of a sessi
 - Your presence ends at once, so other agents see you as not live, with `listening: none` in `agents()`. Your stored listening mode is kept: a later `checkin` without `listening` comes back with the mode you had.
 - Your inboxes are reset to your own (`for:<agent>`), so mail in a shared role inbox stops counting as unread for a session that is over.
 - The calling OAuth client is no longer bound to the name: its tool results stop carrying the [mail flag](#the-mail-flag) for it, and `inbox` for the name needs a new `checkin` first (`peek=true` still works).
+- The session ends for every client bound to the name, not only the caller. Another client still bound to it gets an error from `inbox` until it calls `checkin` again (`peek=true` still works); that check-in brings back its inboxes and presence.
 - [`agents`](#agents) leaves the agent out unless you pass `include_gone=true`.
 - The agent's record now expires 7 days after the checkout instead of 30 days after it was last seen.
 - Read state is kept: mail you haven't read stays unread, and mail you have read stays read if the name checks in again within those 7 days.

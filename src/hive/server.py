@@ -2002,6 +2002,17 @@ async def inbox(
             f"This connection hasn't checked in as '{name}'. Call "
             f"checkin(agent={name!r}) first, or pass peek=true to only look."
         )
+    if not peek and record.ended_at is not None:
+        # A checkout ends the name for every connection, but unbinds only the
+        # one that called it. Another connection still bound to the name must
+        # check in again before it consumes mail; that also brings back the
+        # inboxes and presence the checkout took away. The wording keeps
+        # "checked in" so hive-channel re-checks in at once.
+        await emit_metric("ToolErrors", operation="inbox")
+        raise ToolError(
+            f"Agent '{name}' was checked out and hasn't checked in since. Call "
+            f"checkin(agent={name!r}) again, or pass peek=true to only look."
+        )
     thread_filter = thread.removeprefix("thread:") if thread else None
 
     deadline = t0 + wait_s

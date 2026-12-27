@@ -1017,6 +1017,31 @@ class TestCheckout:
         await _checkin(ctx)
         assert _keys(await _inbox(ctx)) == ["m1"]
 
+    async def test_other_bound_connection_must_check_in_again(self, env, metric):
+        """A checkout ends the name for every connection bound to it."""
+        _, first = env.connect("first")
+        await _checkin(first)
+        second_id, second = env.connect("second")
+        await _checkin(second)
+        env.send("m1")
+        await _checkout(first)
+        # The second connection is still bound, but the session has ended.
+        assert env.storage.get_client_agents(second_id) == (env.workspace_id, ["me"])
+        ended = env.agent()
+        with pytest.raises(ToolError, match="was checked out and hasn't checked in since") as err:
+            await _inbox(second)
+        # hive-channel re-checks in on errors that say "checked in".
+        assert "checked in" in str(err.value)
+        assert _tool_errors(metric, "inbox") == 1
+        # Nothing was consumed or revived.
+        assert env.agent() == ended
+        assert _keys(await _inbox(second, peek=True)) == ["m1"]
+        assert env.agent() == ended
+        # A new check-in brings the session back and the mail is readable.
+        await _checkin(second)
+        assert env.agent().ended_at is None
+        assert _keys(await _inbox(second)) == ["m1"]
+
     async def test_requires_workspace(self, env):
         _, ctx = env.connect(owner="ghost")
         with pytest.raises(ToolError, match="needs a workspace"):

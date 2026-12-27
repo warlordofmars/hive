@@ -17,7 +17,8 @@ _Changes accumulated on `development` since v0.32.0. Will be rolled into the nex
   back to just `for:<agent>` (so a shared role inbox stops counting as unread
   for a chat that is over), the calling client is unbound from the name, and
   the agent record expires 7 days later instead of 30. Read state is kept, and
-  a later `checkin` starts a new session. (#756)
+  a later `checkin` starts a new session. Any other client still bound to the
+  name must check in again before `inbox` marks mail read. (#756)
 - **`agents(include_gone=...)`.** `agents()` now leaves out agents that
   checked out or haven't been seen for 7 days, and reports how many it left
   out as `hidden`; pass `include_gone=true` to list them all. Live agents are
