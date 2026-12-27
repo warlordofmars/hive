@@ -92,6 +92,20 @@ describe("ErrorBoundary", () => {
     expect(screen.getByTestId("error-boundary")).toBeTruthy();
   });
 
+  it("derives an empty message from an error without one", () => {
+    // Covers the `?? ""` side of getDerivedStateFromError directly: how a
+    // thrown non-Error reaches the boundary depends on the DOM test
+    // environment (jsdom 29 no longer hands React a bare `undefined`).
+    expect(ErrorBoundary.getDerivedStateFromError(undefined)).toEqual({
+      hasError: true,
+      message: "",
+    });
+    expect(ErrorBoundary.getDerivedStateFromError({})).toEqual({
+      hasError: true,
+      message: "",
+    });
+  });
+
   it("does nothing on reload when globalThis.location is unavailable", async () => {
     // Covers the false branch of `if (globalThis.location)` in
     // handleReload — clicking Reload must be a no-op (not a crash) when
