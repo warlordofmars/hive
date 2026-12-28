@@ -372,9 +372,14 @@ All rights reserved.`).
    ```bash
    git fetch origin
    git rebase origin/development
-   git push --force-with-lease
+   git push --force-with-lease origin <branch>
    git log --oneline origin/development..HEAD  # must show ONLY your commits
    ```
+
+   Always name the remote and branch when pushing, and skip `-u`. If git's
+   `push.default` is `matching` (it is on John's Mac), a bare `git push` also
+   pushes `main`, and `-u` writes upstream tracking into the shared
+   `.git/config`.
 
 3. Every PR body must include `Closes #NNN` linking to the GitHub issue.
 
@@ -445,7 +450,7 @@ gh pr merge --auto --merge
    ```bash
    git add CHANGELOG.md
    git commit -m "chore: prepare release vX.Y.Z"
-   git push -u origin release/vX.Y.Z
+   git push origin release/vX.Y.Z
    ```
 
 4. **Open a PR** from `release/vX.Y.Z` → `main`:
@@ -849,15 +854,15 @@ git rebase origin/development
 git log --oneline origin/development..HEAD   # must show ONLY your commits
 ```
 
-Push — use `-u` for a brand-new branch, `--force-with-lease` after a rebase
-on an already-pushed branch:
+Push — always name the remote and branch (no `-u`); use `--force-with-lease`
+after a rebase on an already-pushed branch:
 
 ```bash
 # first push of this branch
-git push -u origin <branch>
+git push origin <branch>
 
 # after a rebase on a branch already pushed
-git push --force-with-lease
+git push --force-with-lease origin <branch>
 ```
 
 Create the PR. **Do not enable auto-merge yet if the linked issue is
@@ -1062,6 +1067,7 @@ update it in the same PR as the change that surfaced it.
 - Any change to the "Autonomous issue workflow" section
 - Any change to the "Stop and ask" list
 - Any change that expands what Claude is permitted to do unattended
+- Any change to the rules in `AGENTS.md` (operating rules for agents other than Claude Code)
 
 ### Stop and ask
 

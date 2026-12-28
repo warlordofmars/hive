@@ -15,7 +15,9 @@ _Changes accumulated on `development` since v0.32.0. Will be rolled into the nex
   file points every agent to `CLAUDE.md` as the single rulebook, lists the gotchas
   that bite first (own worktree, explicit push refspec, the pre-push gate), says
   which parts of `CLAUDE.md` name Claude Code tools and what to use instead, and
-  how delegated jobs from Claude Code's `delegate` skill work. (#772)
+  how delegated jobs from Claude Code's `delegate` skill work. `CLAUDE.md`'s push
+  examples now always name the branch (no `-u`), and `AGENTS.md` joins the rules
+  that need human review. (#772)
 
 ## v0.32.0 — 2026-12-17
 
