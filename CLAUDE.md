@@ -1101,6 +1101,8 @@ In all other cases, make a judgment call and proceed.
 - Push directly to `development` or `main`
 - Merge a PR manually — auto-merge handles this
 - Run `gh release create` — CI owns releases
+- Run `uv run inv deploy` without `--env` — it defaults to **prod**; CI owns prod
+  deploys (use your personal env, e.g. `--env jc`)
 - Hardcode credentials, secrets, or AWS account IDs
 - Use `pip` or `requirements.txt` — always use `uv`
 - Skip `inv pre-push` before creating a PR
