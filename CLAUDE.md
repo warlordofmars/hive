@@ -287,6 +287,8 @@ first).
 - All infra in CDK (Python) under `infra/`
 - All config via environment variables
 - Never hardcode credentials or secrets
+- `.mcp.json` is personal MCP client config and can hold a Hive API key; it's
+  gitignored, so never force-add it
 - AWS credentials in GitHub Actions via OIDC (no long-lived access keys)
 - Pin third-party GitHub Actions to full commit SHAs, not mutable version tags
   (e.g. `uses: actions/checkout@<sha> # v4`); use

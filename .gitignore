@@ -37,3 +37,6 @@ infra/cdk.out/
 # Claude Code
 .claude/
 .autonomous-progress
+
+# Personal MCP client config (can hold a Hive API key); never commit
+.mcp.json

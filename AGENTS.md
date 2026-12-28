@@ -18,7 +18,7 @@ Everything in `CLAUDE.md` applies to you, in particular:
 
 - **Work in your own git worktree,** never in the main checkout; other agents work in this repo at the same time. If your tool doesn't make one, run `git fetch origin && git worktree add --no-track -b <branch> <path> origin/development && cd <path>`, then `uv sync` (and `npm ci --prefix ui` before pushing, because the pre-push gate runs the UI tests).
 - **Name the remote and branch on every push,** as `CLAUDE.md` does: `git push origin <branch>`, and `git push --force-with-lease origin <branch>` after a rebase. Don't add `-u`: upstream tracking writes the shared `.git/config`. If git's `push.default` is `matching` (it is on John's Mac), a bare `git push` also pushes `main`.
-- **`.mcp.json` is not gitignored and can hold a Hive API key.** Never stage or commit it, in any checkout or worktree.
+- **`.mcp.json` is personal and can hold a Hive API key.** It's gitignored; never force-add or commit it, in any checkout or worktree.
 
 ## What is Claude Code's own
 
