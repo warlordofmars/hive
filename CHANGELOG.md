@@ -8,6 +8,15 @@ See the [GitHub releases page](https://github.com/warlordofmars/hive/releases) f
 
 _Changes accumulated on `development` since v0.32.0. Will be rolled into the next release._
 
+### Meta
+
+- **`AGENTS.md` for agents other than Claude Code.** Codex and Antigravity read
+  `AGENTS.md`, not `CLAUDE.md`, so they started without this repo's rules. The new
+  file points every agent to `CLAUDE.md` as the single rulebook, lists the gotchas
+  that bite first (own worktree, explicit push refspec, the pre-push gate), says
+  which parts of `CLAUDE.md` name Claude Code tools and what to use instead, and
+  how delegated jobs from Claude Code's `delegate` skill work. (#772)
+
 ## v0.32.0 — 2026-12-17
 
 A marketing release that rebuilds the homepage around a single goal: getting

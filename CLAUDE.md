@@ -114,6 +114,7 @@ hive/
 │       └── synthetic-traffic.yml  # Scheduled synthetic traffic
 ├── tasks.py                   # Invoke task definitions (lint, test, deploy)
 ├── pyproject.toml
+├── AGENTS.md                  # For Codex, Antigravity and other agents: points to this file
 └── README.md
 ```
 
