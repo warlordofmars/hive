@@ -1,6 +1,6 @@
 # Agents working on Hive
 
-**Read `CLAUDE.md` first.** It is this repo's single set of instructions for every coding agent: Claude Code, OpenAI Codex, Google Antigravity (`agy`), GitHub Copilot, or any other. It covers the stack, the constraints, the commands, testing, and the PR workflow. This file only adds what applies to agents other than Claude Code. If the two ever disagree, `CLAUDE.md` wins, except where "Delegated jobs" below restricts delegated runs further. Report a mismatch rather than editing this file inside an unrelated task: changes to `AGENTS.md` go through a human-reviewed PR (`CLAUDE.md`, "Keeping CLAUDE.md current").
+**Read `CLAUDE.md` first.** It is this repo's single set of instructions for every coding agent: Claude Code, OpenAI Codex, Google Antigravity (`agy`), GitHub Copilot, or any other. It covers the stack, the constraints, the commands, testing, and the PR workflow. This file only adds what applies to agents other than Claude Code. If the two ever disagree, `CLAUDE.md` wins, except where this file is stricter (working in your own worktree, and "Delegated jobs" below). Report a mismatch rather than editing this file inside an unrelated task: changes to `AGENTS.md` go through a human-reviewed PR (`CLAUDE.md`, "Keeping CLAUDE.md current").
 
 ## What binds every agent
 
@@ -17,7 +17,7 @@ Everything in `CLAUDE.md` applies to you, in particular:
 ## The things that bite first
 
 - **Work in your own git worktree,** never in the main checkout; other agents work in this repo at the same time. If your tool doesn't make one, run `git fetch origin && git worktree add --no-track -b <branch> <path> origin/development && cd <path>`, then `uv sync` (and `npm ci --prefix ui` before pushing, because the pre-push gate runs the UI tests).
-- **Name the remote and branch on every push,** as `CLAUDE.md` does: `git push origin <branch>`, and `git push --force-with-lease origin <branch>` after a rebase. Don't add `-u`: upstream tracking writes the shared `.git/config`. If git's `push.default` is `matching` (it is on John's Mac), a bare `git push` also pushes `main`.
+- **Name the remote and branch on every push,** as `CLAUDE.md` does: `git push origin <branch>`, and `git push --force-with-lease origin <branch>` after a rebase. Don't add `-u`: upstream tracking writes the shared `.git/config`. If git's `push.default` is `matching` (it is on John's Mac), a bare `git push` pushes every local branch that also exists on `origin`, including `main`, `development` and other worktrees' branches.
 - **`.mcp.json` is personal and can hold a Hive API key.** It's gitignored; never force-add or commit it, in any checkout or worktree.
 
 ## What is Claude Code's own

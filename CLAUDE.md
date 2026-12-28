@@ -379,8 +379,9 @@ All rights reserved.`).
    ```
 
    Always name the remote and branch when pushing, and skip `-u`. If git's
-   `push.default` is `matching` (it is on John's Mac), a bare `git push` also
-   pushes `main`, and `-u` writes upstream tracking into the shared
+   `push.default` is `matching` (it is on John's Mac), a bare `git push` pushes
+   every local branch that also exists on `origin` (`main`, `development`, other
+   worktrees' branches), and `-u` writes upstream tracking into the shared
    `.git/config`.
 
 3. Every PR body must include `Closes #NNN` linking to the GitHub issue.
