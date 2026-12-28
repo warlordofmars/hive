@@ -364,7 +364,7 @@ All rights reserved.`).
 
    ```bash
    git fetch origin
-   git checkout -b fix/my-fix origin/development
+   git checkout --no-track -b fix/my-fix origin/development
    ```
 
 2. Before `gh pr create`, rebase and verify clean history:
@@ -421,7 +421,7 @@ gh pr merge --auto --merge
 
    ```bash
    git fetch origin
-   git checkout -b release/vX.Y.Z origin/development
+   git checkout --no-track -b release/vX.Y.Z origin/development
    ```
 
 2. **Pick the version number from the drained milestone, not from
@@ -782,11 +782,11 @@ Name the branch to match the issue type:
 git fetch origin
 
 # bug fix
-git checkout -b fix/issue-<number>-<short-slug> origin/development
+git checkout --no-track -b fix/issue-<number>-<short-slug> origin/development
 # feature / enhancement
-git checkout -b feat/issue-<number>-<short-slug> origin/development
+git checkout --no-track -b feat/issue-<number>-<short-slug> origin/development
 # chore / docs / refactor
-git checkout -b chore/issue-<number>-<short-slug> origin/development
+git checkout --no-track -b chore/issue-<number>-<short-slug> origin/development
 ```
 
 #### 3. Implement
@@ -897,7 +897,7 @@ gh run watch <run-id>
 If any check fails:
 1. Read the failure: `gh run view <run-id> --log-failed`
 2. Fix on the same branch
-3. `git push`
+3. `git push origin <branch>`
 4. Get the new run ID: `gh run list --branch <branch> --limit 1`
 5. Return to watching
 
@@ -1067,7 +1067,7 @@ update it in the same PR as the change that surfaced it.
 - Any change to the "Autonomous issue workflow" section
 - Any change to the "Stop and ask" list
 - Any change that expands what Claude is permitted to do unattended
-- Any change to the rules in `AGENTS.md` (operating rules for agents other than Claude Code)
+- Any change to `AGENTS.md` or `.github/copilot-instructions.md` (operating rules for other agents and for Copilot review)
 
 ### Stop and ask
 
