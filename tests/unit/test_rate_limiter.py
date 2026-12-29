@@ -10,6 +10,7 @@ dependency.
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import boto3
@@ -84,6 +85,18 @@ class TestIncrementRateLimitCounter:
             assert c2 == 1
 
 
+_FIXED_NOW = datetime(2026, 4, 12, 12, 0, 30, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def fixed_rate_limit_clock():
+    """Keep repeated calls in the same UTC minute and day."""
+    with patch("hive.rate_limiter.datetime") as clock:
+        clock.now.return_value = _FIXED_NOW
+        yield
+
+
+@pytest.mark.usefixtures("fixed_rate_limit_clock")
 class TestCheckRateLimit:
     def test_allows_request_under_limit(self):
         with mock_aws():
@@ -110,7 +123,7 @@ class TestCheckRateLimit:
                 check_rate_limit("client-x", storage)
                 with pytest.raises(RateLimitExceeded) as exc_info:
                     check_rate_limit("client-x", storage)
-                assert exc_info.value.retry_after > 0
+                assert exc_info.value.retry_after == 30
 
     def test_raises_when_rpd_exceeded(self):
         with mock_aws():
@@ -126,7 +139,7 @@ class TestCheckRateLimit:
                 check_rate_limit("client-y", storage)
                 with pytest.raises(RateLimitExceeded) as exc_info:
                     check_rate_limit("client-y", storage)
-                assert exc_info.value.retry_after > 0
+                assert exc_info.value.retry_after == 12 * 3600 - 30
 
     def test_exempt_client_bypasses_limit(self):
         with mock_aws():
@@ -173,14 +186,13 @@ class TestCheckRateLimit:
 
 
 def _day_counter(storage, client_id: str) -> int | None:
-    """Current value of today's per-day counter for ``client_id`` (None if unset)."""
-    from datetime import datetime, timezone
-
-    day_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    """Read the counter for the same UTC day used by the rate limiter."""
+    day_key = _FIXED_NOW.strftime("%Y-%m-%d")
     item = storage.table.get_item(Key={"PK": f"RATELIMIT#{client_id}#day#{day_key}", "SK": "META"})
     return int(item["Item"]["count"]) if "Item" in item else None
 
 
+@pytest.mark.usefixtures("fixed_rate_limit_clock")
 class TestCountDailyFalse:
     """``count_daily=False`` (long-poll ``inbox`` waits, #734) skips the day window."""
 
@@ -227,6 +239,7 @@ class TestCountDailyFalse:
             assert _day_counter(storage, "caller") == 1
 
 
+@pytest.mark.usefixtures("fixed_rate_limit_clock")
 class TestChargeDaily:
     """``charge_daily`` counts one call against today's window without enforcing it."""
 
