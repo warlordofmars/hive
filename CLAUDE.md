@@ -114,6 +114,7 @@ hive/
 │       └── synthetic-traffic.yml  # Scheduled synthetic traffic
 ├── tasks.py                   # Invoke task definitions (lint, test, deploy)
 ├── pyproject.toml
+├── AGENTS.md                  # For Codex, Antigravity and other agents: points to this file
 └── README.md
 ```
 
@@ -286,6 +287,8 @@ first).
 - All infra in CDK (Python) under `infra/`
 - All config via environment variables
 - Never hardcode credentials or secrets
+- `.mcp.json` is personal MCP client config and can hold a Hive API key; it's
+  gitignored, so never force-add it
 - AWS credentials in GitHub Actions via OIDC (no long-lived access keys)
 - Pin third-party GitHub Actions to full commit SHAs, not mutable version tags
   (e.g. `uses: actions/checkout@<sha> # v4`); use
@@ -363,7 +366,7 @@ All rights reserved.`).
 
    ```bash
    git fetch origin
-   git checkout -b fix/my-fix origin/development
+   git checkout --no-track -b fix/my-fix origin/development
    ```
 
 2. Before `gh pr create`, rebase and verify clean history:
@@ -371,9 +374,15 @@ All rights reserved.`).
    ```bash
    git fetch origin
    git rebase origin/development
-   git push --force-with-lease
+   git push --force-with-lease origin <branch>
    git log --oneline origin/development..HEAD  # must show ONLY your commits
    ```
+
+   Always name the remote and branch when pushing, and skip `-u`. If git's
+   `push.default` is `matching` (it is on John's Mac), a bare `git push` pushes
+   every local branch that also exists on `origin` (`main`, `development`, other
+   worktrees' branches), and `-u` writes upstream tracking into the shared
+   `.git/config`.
 
 3. Every PR body must include `Closes #NNN` linking to the GitHub issue.
 
@@ -415,7 +424,7 @@ gh pr merge --auto --merge
 
    ```bash
    git fetch origin
-   git checkout -b release/vX.Y.Z origin/development
+   git checkout --no-track -b release/vX.Y.Z origin/development
    ```
 
 2. **Pick the version number from the drained milestone, not from
@@ -444,7 +453,7 @@ gh pr merge --auto --merge
    ```bash
    git add CHANGELOG.md
    git commit -m "chore: prepare release vX.Y.Z"
-   git push -u origin release/vX.Y.Z
+   git push origin release/vX.Y.Z
    ```
 
 4. **Open a PR** from `release/vX.Y.Z` → `main`:
@@ -776,11 +785,11 @@ Name the branch to match the issue type:
 git fetch origin
 
 # bug fix
-git checkout -b fix/issue-<number>-<short-slug> origin/development
+git checkout --no-track -b fix/issue-<number>-<short-slug> origin/development
 # feature / enhancement
-git checkout -b feat/issue-<number>-<short-slug> origin/development
+git checkout --no-track -b feat/issue-<number>-<short-slug> origin/development
 # chore / docs / refactor
-git checkout -b chore/issue-<number>-<short-slug> origin/development
+git checkout --no-track -b chore/issue-<number>-<short-slug> origin/development
 ```
 
 #### 3. Implement
@@ -848,15 +857,15 @@ git rebase origin/development
 git log --oneline origin/development..HEAD   # must show ONLY your commits
 ```
 
-Push — use `-u` for a brand-new branch, `--force-with-lease` after a rebase
-on an already-pushed branch:
+Push — always name the remote and branch (no `-u`); use `--force-with-lease`
+after a rebase on an already-pushed branch:
 
 ```bash
 # first push of this branch
-git push -u origin <branch>
+git push origin <branch>
 
 # after a rebase on a branch already pushed
-git push --force-with-lease
+git push --force-with-lease origin <branch>
 ```
 
 Create the PR. **Do not enable auto-merge yet if the linked issue is
@@ -891,7 +900,7 @@ gh run watch <run-id>
 If any check fails:
 1. Read the failure: `gh run view <run-id> --log-failed`
 2. Fix on the same branch
-3. `git push`
+3. `git push origin <branch>`
 4. Get the new run ID: `gh run list --branch <branch> --limit 1`
 5. Return to watching
 
@@ -1061,6 +1070,7 @@ update it in the same PR as the change that surfaced it.
 - Any change to the "Autonomous issue workflow" section
 - Any change to the "Stop and ask" list
 - Any change that expands what Claude is permitted to do unattended
+- Any change to `AGENTS.md` or `.github/copilot-instructions.md` (operating rules for other agents and for Copilot review)
 
 ### Stop and ask
 
@@ -1091,6 +1101,8 @@ In all other cases, make a judgment call and proceed.
 - Push directly to `development` or `main`
 - Merge a PR manually — auto-merge handles this
 - Run `gh release create` — CI owns releases
+- Run `uv run inv deploy` without `--env` — it defaults to **prod**; CI owns prod
+  deploys (use your personal env, e.g. `--env jc`)
 - Hardcode credentials, secrets, or AWS account IDs
 - Use `pip` or `requirements.txt` — always use `uv`
 - Skip `inv pre-push` before creating a PR

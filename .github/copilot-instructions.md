@@ -56,8 +56,8 @@ The agent will auto-dismiss these as style-only nits and move on.
 
 ## Agent-specific rule
 
-If you spot a change to `CLAUDE.md §Autonomous issue workflow` or
-`§Stop and ask`, **flag it**. Those sections must go through human
+If you spot a change to `CLAUDE.md §Autonomous issue workflow`,
+`§Stop and ask`, `AGENTS.md`, or this file, **flag it**. Those sections must go through human
 review — the autonomous agent is not allowed to auto-merge changes to
 its own operating rules. The agent already knows this; if it slipped
 through, that's a regression the human reviewer needs to see.
