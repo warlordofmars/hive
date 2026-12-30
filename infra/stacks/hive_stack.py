@@ -753,7 +753,7 @@ exports.handler = async (event) => {
             ),
             rules=[
                 # Managed: OWASP Top 10 protections — enforced on the whole site
-                # EXCEPT the /mcp and /oauth endpoints.
+                # EXCEPT the /mcp, /oauth and /.well-known endpoints.
                 #
                 # /mcp is an OAuth-gated JSON-RPC API whose payloads include
                 # multi-MB base64 blobs (remember_blob, #665): SizeRestrictions_BODY
@@ -769,12 +769,23 @@ exports.handler = async (event) => {
                 # /oauth has its own strict validation (registered client, registered
                 # redirect_uri, PKCE) and is rate-limited.
                 #
-                # Scoping the group down to NOT (/mcp* OR /oauth/*) keeps full
-                # protection on the public surface (UI, docs, management API). Both
-                # exempted paths stay covered by AWSManagedRulesKnownBadInputs and the
-                # GlobalRateLimit rate-based rule below (plus OAuthRateLimit for
-                # /oauth/*); the next /mcp size ceiling is the Lambda Function URL
-                # ~6 MB request limit (~4 MB of binary).
+                # /.well-known serves the OAuth discovery documents (RFC 8414
+                # authorization-server metadata, RFC 9728 protected-resource
+                # metadata): static, public JSON that takes no input. MCP clients
+                # that send no User-Agent header (e.g. the GitHub Copilot app) hit
+                # the managed rule NoUserAgent_HEADER and get a 403, which the
+                # distribution's error_responses rewrite into the SPA's index.html
+                # with status 200 — so the client fails discovery with "error
+                # decoding response body" (#760, #761). The same rule never fires on
+                # /mcp or /oauth/ because both are already exempt.
+                #
+                # Scoping the group down to NOT (/mcp* OR /oauth/* OR /.well-known/*)
+                # keeps full protection on the public surface (UI, docs, management
+                # API). All exempted paths stay covered by
+                # AWSManagedRulesKnownBadInputs and the GlobalRateLimit rate-based
+                # rule below (plus OAuthRateLimit for /oauth/*); the next /mcp size
+                # ceiling is the Lambda Function URL ~6 MB request limit (~4 MB of
+                # binary).
                 wafv2.CfnWebACL.RuleProperty(
                     name="AWSManagedRulesCommonRuleSet",
                     priority=0,
@@ -807,6 +818,22 @@ exports.handler = async (event) => {
                                                         # Trailing slash so this matches exactly the
                                                         # CloudFront-routed /oauth/* paths, not /oauth2 etc.
                                                         search_string="/oauth/",
+                                                        field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(
+                                                            uri_path={}
+                                                        ),
+                                                        text_transformations=[
+                                                            wafv2.CfnWebACL.TextTransformationProperty(
+                                                                priority=0, type="NONE"
+                                                            )
+                                                        ],
+                                                        positional_constraint="STARTS_WITH",
+                                                    )
+                                                ),
+                                                wafv2.CfnWebACL.StatementProperty(
+                                                    byte_match_statement=wafv2.CfnWebACL.ByteMatchStatementProperty(
+                                                        # OAuth discovery documents (RFC 8414 / RFC 9728);
+                                                        # see the comment block above.
+                                                        search_string="/.well-known/",
                                                         field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(
                                                             uri_path={}
                                                         ),
